@@ -319,7 +319,7 @@ impl GpuDevice for MockDevice {
         guard.alloc(bytes)
     }
 
-    fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> {
+    unsafe fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> {
         let mut guard = self
             .mem
             .lock()
@@ -346,7 +346,7 @@ impl GpuDevice for MockDevice {
         })
     }
 
-    fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError> {
+    unsafe fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError> {
         let mut guard = self
             .mem
             .lock()
@@ -397,7 +397,7 @@ impl GpuDevice for MockDevice {
         Ok(())
     }
 
-    fn memcpy_htod_async(
+    unsafe fn memcpy_htod_async(
         &self,
         dst: DeviceBuf,
         src: &[u8],
@@ -406,7 +406,7 @@ impl GpuDevice for MockDevice {
         self.memcpy_htod(dst, src)
     }
 
-    fn memcpy_dtoh_async(
+    unsafe fn memcpy_dtoh_async(
         &self,
         dst: &mut [u8],
         src: DeviceBuf,
@@ -461,7 +461,7 @@ impl GpuDevice for MockDevice {
         Ok(ModuleHandle(h))
     }
 
-    fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError> {
+    unsafe fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError> {
         let mut guard = self
             .mem
             .lock()
@@ -527,7 +527,7 @@ impl GpuDevice for MockDevice {
         Ok(StreamHandle(h))
     }
 
-    fn destroy_stream(&self, _stream: StreamHandle) -> Result<(), HalError> {
+    unsafe fn destroy_stream(&self, _stream: StreamHandle) -> Result<(), HalError> {
         Ok(())
     }
 
@@ -558,7 +558,7 @@ impl GpuDevice for MockDevice {
         Ok(EventHandle(h))
     }
 
-    fn destroy_event(&self, _event: EventHandle) -> Result<(), HalError> {
+    unsafe fn destroy_event(&self, _event: EventHandle) -> Result<(), HalError> {
         Ok(())
     }
 

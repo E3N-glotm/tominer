@@ -503,7 +503,8 @@ async fn run_isolated_worker_async(
         let shadow_stream = match dev.create_stream(StreamPriority::Low) {
             Ok(s) => s,
             Err(err) => {
-                let _ = dev.destroy_stream(active_stream);
+                // SAFETY: `active_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(active_stream) };
                 send_ipc_locked(
                     &ipc_write,
                     WorkerToSupervisor::GpuStateChanged {
@@ -520,8 +521,10 @@ async fn run_isolated_worker_async(
         let lane = match dev.load_lane(&bundle, clock, None) {
             Ok(l) => l,
             Err(err) => {
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
+                // SAFETY: `shadow_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                // SAFETY: `active_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(active_stream) };
                 send_ipc_locked(
                     &ipc_write,
                     WorkerToSupervisor::GpuStateChanged {
@@ -596,7 +599,8 @@ async fn run_isolated_worker_async(
                             error = %spec_err,
                             "compact128 specialized lane self-test failed; unloading and falling back to standard lane"
                         );
-                        let _ = dev.unload_module(mod_h);
+                        // SAFETY: Module unloaded once on startup fallback before any kernel launch.
+                        let _ = unsafe { dev.unload_module(mod_h) };
                         if let Err(fb_err) = qualify_specialized_lanes(
                             dev.as_ref(),
                             lane.as_ref(),
@@ -604,8 +608,10 @@ async fn run_isolated_worker_async(
                             shadow_stream,
                             active_stream,
                         ) {
-                            let _ = dev.destroy_stream(shadow_stream);
-                            let _ = dev.destroy_stream(active_stream);
+                            // SAFETY: `shadow_stream` is idle/synchronized; destroyed once.
+                            let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                            // SAFETY: `active_stream` is idle/synchronized; destroyed once.
+                            let _ = unsafe { dev.destroy_stream(active_stream) };
                             send_ipc_locked(
                                 &ipc_write,
                                 WorkerToSupervisor::GpuStateChanged {
@@ -619,8 +625,10 @@ async fn run_isolated_worker_async(
                         recovered = true;
                     }
                     if !recovered {
-                        let _ = dev.destroy_stream(shadow_stream);
-                        let _ = dev.destroy_stream(active_stream);
+                        // SAFETY: `shadow_stream` is idle/synchronized; destroyed once.
+                        let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                        // SAFETY: `active_stream` is idle/synchronized; destroyed once.
+                        let _ = unsafe { dev.destroy_stream(active_stream) };
                         send_ipc_locked(
                             &ipc_write,
                             WorkerToSupervisor::GpuStateChanged {
@@ -635,8 +643,10 @@ async fn run_isolated_worker_async(
                 r
             }
             Err(err) => {
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
+                // SAFETY: `shadow_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                // SAFETY: `active_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(active_stream) };
                 send_ipc_locked(
                     &ipc_write,
                     WorkerToSupervisor::GpuStateChanged {
@@ -748,8 +758,10 @@ async fn run_isolated_worker_async(
         ) {
             Ok(pw) => pw,
             Err(err) => {
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
+                // SAFETY: `shadow_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                // SAFETY: `active_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(active_stream) };
                 tracing::error!(error = %err, "failed to spawn ProofWorker in isolated worker");
                 return EXIT_GPU_FAULT;
             }
@@ -772,7 +784,9 @@ async fn run_isolated_worker_async(
         let vram_budget_mib = cfg.vram_budget_mib;
         let iter_profile_enabled = cfg.iter_profile;
         let dropped_shares_gpu = Arc::clone(&dropped_shares);
-        let wd_last_progress = Arc::new(AtomicU64::new(now_unix_ms()));
+        let wd_last_progress = Arc::new(AtomicU64::new(
+            tominer_pearl::meter::monotonic_now_ms(),
+        ));
         let wd_active_mining = Arc::new(AtomicBool::new(false));
         let wd_last_progress_task = Arc::clone(&wd_last_progress);
         let wd_active_mining_task = Arc::clone(&wd_active_mining);
@@ -792,7 +806,8 @@ async fn run_isolated_worker_async(
                         continue;
                     }
                     let last = wd_last_progress_task.load(Ordering::Acquire);
-                    let elapsed_secs = now_unix_ms().saturating_sub(last) / 1_000;
+                    let elapsed_secs =
+                        tominer_pearl::meter::monotonic_now_ms().saturating_sub(last) / 1_000;
                     if elapsed_secs >= timeout_secs {
                         tracing::error!(
                             pci = %wd_pci,
@@ -878,9 +893,12 @@ async fn run_isolated_worker_async(
                     Ok(p) => p,
                     Err(err) => {
                         abort_for_gpu.unregister_gpu(0);
-                        let _ = dev.free_pinned_mapped(cancel_pinned);
-                        let _ = dev.destroy_stream(shadow_stream);
-                        let _ = dev.destroy_stream(active_stream);
+                        // SAFETY: GPU unregistered from abort fanout and streams idle before freeing once.
+                        let _ = unsafe { dev.free_pinned_mapped(cancel_pinned) };
+                        // SAFETY: `shadow_stream` is idle/synchronized; destroyed once.
+                        let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                        // SAFETY: `active_stream` is idle/synchronized; destroyed once.
+                        let _ = unsafe { dev.destroy_stream(active_stream) };
                         let detail = format!("GpuExecutionPipeline init failed: {err}");
                         write_fault_report_file(pci_bus_id.as_str(), -1, "init", &detail);
                         send_ipc_locked(
@@ -944,7 +962,7 @@ async fn run_isolated_worker_async(
                             cancel_atomic,
                         );
                         wd_active_mining.store(false, Ordering::Release);
-                        wd_last_progress.store(now_unix_ms(), Ordering::Release);
+                        wd_last_progress.store(tominer_pearl::meter::monotonic_now_ms(), Ordering::Release);
                         if last_hb.elapsed() >= Duration::from_secs(1) {
                             last_hb = Instant::now();
                             send_ipc_locked(
@@ -985,7 +1003,7 @@ async fn run_isolated_worker_async(
                                             nonce_stride = assigned.nonce_stride.max(1);
                                             nonce_counter = 0;
                                         }
-                                        wd_last_progress.store(now_unix_ms(), Ordering::Release);
+                                        wd_last_progress.store(tominer_pearl::meter::monotonic_now_ms(), Ordering::Release);
                                         wd_active_mining.store(true, Ordering::Release);
                                     }
                                     Err(err) => {
@@ -1014,7 +1032,7 @@ async fn run_isolated_worker_async(
                             None => {
                                 pipeline.clear_job(dev.as_ref(), active_stream, shadow_stream);
                                 wd_active_mining.store(false, Ordering::Release);
-                                wd_last_progress.store(now_unix_ms(), Ordering::Release);
+                                wd_last_progress.store(tominer_pearl::meter::monotonic_now_ms(), Ordering::Release);
                                 if last_hb.elapsed() >= Duration::from_secs(1) {
                                     last_hb = Instant::now();
                                     send_ipc_locked(
@@ -1040,7 +1058,7 @@ async fn run_isolated_worker_async(
 
                     if pipeline.active_job().is_none() {
                         wd_active_mining.store(false, Ordering::Release);
-                        wd_last_progress.store(now_unix_ms(), Ordering::Release);
+                        wd_last_progress.store(tominer_pearl::meter::monotonic_now_ms(), Ordering::Release);
                         std::thread::sleep(Duration::from_millis(25));
                         continue;
                     }
@@ -1068,7 +1086,7 @@ async fn run_isolated_worker_async(
                     match step_res {
                         Ok(out) => {
                             wd_last_progress
-                                .store(pipeline.last_progress_epoch_ms(), Ordering::Release);
+                                .store(pipeline.last_progress_mono_ms(), Ordering::Release);
                             if out.cancelled {
                                 continue;
                             }
@@ -1153,9 +1171,12 @@ async fn run_isolated_worker_async(
                 wd_active_mining.store(false, Ordering::Release);
                 abort_for_gpu.unregister_gpu(0);
                 pipeline.teardown(dev.as_ref(), active_stream, shadow_stream);
-                let _ = dev.free_pinned_mapped(cancel_pinned);
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
+                // SAFETY: GPU unregistered from abort fanout and streams idle before freeing once.
+                let _ = unsafe { dev.free_pinned_mapped(cancel_pinned) };
+                // SAFETY: `shadow_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                // SAFETY: `active_stream` is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(active_stream) };
             });
 
         match handle {
@@ -1755,12 +1776,12 @@ async fn run_shared_worker_core(
             _ = watchdog_tick.tick() => {
                 if daemon_opts.watchdog_timeout_secs > 0 {
                     if let Some(ref rt) = gpu_runtime {
-                        let now_ms = now_unix_ms();
+                        let now_ms = tominer_pearl::meter::monotonic_now_ms();
                         for wd in rt.watchdog_handles() {
                             if !wd.active_mining.load(Ordering::Acquire) {
                                 continue;
                             }
-                            let last = wd.last_progress_epoch_ms.load(Ordering::Acquire);
+                            let last = wd.last_progress_mono_ms.load(Ordering::Acquire);
                             let elapsed_secs = now_ms.saturating_sub(last) / 1_000;
                             if elapsed_secs >= daemon_opts.watchdog_timeout_secs {
                                 tracing::error!(

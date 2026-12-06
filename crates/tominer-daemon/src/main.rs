@@ -24,7 +24,27 @@ use tominer_core::exit_codes::{EXIT_CLI_ERROR, EXIT_OK};
 use crate::cli::{Cli, Commands};
 use crate::supervisor::ENV_INTERNAL_WORKER;
 
+/// Restricts Windows implicit DLL search order strictly to `System32` before spawning threads
+/// or dynamically loading GPU driver libraries.
+#[cfg(windows)]
+fn harden_windows_dll_search_order() {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    }
+    // SAFETY: Executed once at the very start of `main()` before spawning threads or calling
+    // `LoadLibrary*` / `dlopen`.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+#[cfg(not(windows))]
+fn harden_windows_dll_search_order() {}
+
 fn main() {
+    harden_windows_dll_search_order();
     let code = run();
     process::exit(code);
 }

@@ -4,11 +4,13 @@ use std::io::{Read, Write};
 
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::Engine;
-use bincode::Options as _;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use tominer_core::protocol::{PlainProof, ProofEncoding, ProtocolError};
+use tominer_core::protocol::{
+    decode_plain_proof_bincode, encode_plain_proof_bincode, PlainProof, ProofEncoding,
+    ProtocolError,
+};
 
 /// Maximum wire proof size accepted before base64 encoding (`4 MiB`).
 /// Accommodates uncompressed (`ProofEncoding::Raw`) `K=32768` proofs (`~934 KiB`) as well as
@@ -25,9 +27,7 @@ pub fn encode_plain_proof_wire(
     encoding: ProofEncoding,
 ) -> Result<String, ProtocolError> {
     proof.validate_structure()?;
-    let raw = bincode::serialize(proof).map_err(|e| ProtocolError::InvalidProofStructure {
-        reason: format!("bincode serialize PlainProof failed: {e}"),
-    })?;
+    let raw = encode_plain_proof_bincode(proof)?;
 
     let compressed = match encoding {
         ProofEncoding::Raw => raw,
@@ -145,14 +145,7 @@ pub fn decode_plain_proof_wire(
         });
     }
 
-    let proof: PlainProof = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .with_limit(MAX_DECOMPRESSED_PROOF_BYTES as u64)
-        .deserialize(&raw)
-        .map_err(|e| ProtocolError::InvalidProofStructure {
-            reason: format!("bincode deserialize PlainProof failed: {e}"),
-        })?;
+    let proof = decode_plain_proof_bincode(&raw, MAX_DECOMPRESSED_PROOF_BYTES)?;
     proof.validate_structure()?;
     Ok(proof)
 }

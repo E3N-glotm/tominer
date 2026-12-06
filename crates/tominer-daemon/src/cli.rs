@@ -144,7 +144,7 @@ pub struct TuneArgs {
 }
 
 /// Mining, device discovery, networking, API, telemetry, OC, and supervision CLI options.
-#[derive(Debug, Clone, Default, Args)]
+#[derive(Clone, Default, Args)]
 pub struct RunArgs {
     // ── Config & Pool ────────────────────────────────────────────────────────
     /// Explicit path to `config.toml` (missing or invalid file fails with exit 1).
@@ -487,6 +487,44 @@ pub struct RunArgs {
     pub kernel_bundle: Option<PathBuf>,
 }
 
+fn redact_proxy_uri_cli(raw: &str) -> String {
+    let (scheme, rest) = match raw.find("://") {
+        Some(idx) => (&raw[..idx + 3], &raw[idx + 3..]),
+        None => ("", raw),
+    };
+    if let Some(at) = rest.rfind('@') {
+        format!("{scheme}[REDACTED]@{}", &rest[at + 1..])
+    } else {
+        raw.to_string()
+    }
+}
+
+impl std::fmt::Debug for RunArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunArgs")
+            .field("config", &self.config)
+            .field("url", &self.url)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("worker", &self.worker)
+            .field("devices", &self.devices)
+            .field("devices_pci", &self.devices_pci)
+            .field("isolate_gpus", &self.isolate_gpus)
+            .field("proxy", &self.proxy.as_deref().map(redact_proxy_uri_cli))
+            .field("proxy_user", &self.proxy_user)
+            .field(
+                "proxy_pass",
+                &self.proxy_pass.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy_dns", &self.proxy_dns)
+            .field("api_port", &self.api_port)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_control", &self.api_control)
+            .field("state_dir", &self.state_dir)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Daemon-only supervision knobs extracted alongside [`ResolvedConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonRuntimeOpts {
@@ -504,11 +542,44 @@ impl RunArgs {
     /// Boolean flags only populate `Some(true)` when explicitly set on the command line so
     /// lower-precedence layers (`config.toml`, `TOMINER_*`) remain intact when omitted.
     pub fn to_cli_overrides(&self) -> CliOverrides {
+        // When re-exec'd as an internal worker subprocess, supervisor strips secret CLI flags
+        // (`-p/--password`, `--api-key`, `--proxy-pass`, and credential-bearing `--proxy`) out of
+        // child `argv` and forwards them via standard `TOMINER_*` env vars alongside a non-secret
+        // marker (`TOMINER_INTERNAL_CLI_SECRETS`) so CLI-layer precedence is preserved without
+        // exposing secrets in `/proc/<pid>/cmdline`.
+        let promoted =
+            if std::env::var(crate::supervisor::ENV_INTERNAL_WORKER).as_deref() == Ok("1") {
+                std::env::var(crate::supervisor::ENV_INTERNAL_CLI_SECRETS).unwrap_or_default()
+            } else {
+                String::new()
+            };
+        let has_promoted = |key: &str| promoted.split(',').any(|k| k == key);
+        let password = self.password.clone().or_else(|| {
+            has_promoted("password")
+                .then(|| std::env::var("TOMINER_PASSWORD").ok())
+                .flatten()
+        });
+        let api_key = self.api_key.clone().or_else(|| {
+            has_promoted("api_key")
+                .then(|| std::env::var("TOMINER_API_KEY").ok())
+                .flatten()
+        });
+        let proxy_pass = self.proxy_pass.clone().or_else(|| {
+            has_promoted("proxy_pass")
+                .then(|| std::env::var("TOMINER_PROXY_PASS").ok())
+                .flatten()
+        });
+        let proxy = self.proxy.clone().or_else(|| {
+            has_promoted("proxy")
+                .then(|| std::env::var("TOMINER_PROXY").ok())
+                .flatten()
+        });
+
         CliOverrides {
             urls: (!self.url.is_empty()).then(|| self.url.clone()),
             user: self.user.clone(),
             worker: self.worker.clone(),
-            password: self.password.clone(),
+            password,
             legacy_auth: self.legacy_auth.then_some(true),
             job_timeout_secs: self.job_timeout,
             keepalive: self.keepalive.then_some(true),
@@ -520,13 +591,13 @@ impl RunArgs {
 
             dns_over_https: self.dns_over_https.clone(),
             doh_urls: (!self.doh_url.is_empty()).then(|| self.doh_url.clone()),
-            proxy: self.proxy.clone(),
+            proxy,
             proxy_user: self.proxy_user.clone(),
-            proxy_pass: self.proxy_pass.clone(),
+            proxy_pass,
             proxy_dns: self.proxy_dns.clone(),
 
             api_bind: self.api_port.clone(),
-            api_key: self.api_key.clone(),
+            api_key,
             api_control: self.api_control.clone(),
             api_stats_html: self.api_stats.then_some(true),
             state_dir: self.state_dir.clone(),

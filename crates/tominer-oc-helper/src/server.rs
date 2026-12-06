@@ -9,19 +9,110 @@
 //!   JSON frame protocol and dead-man lease rollback semantics.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tominer_core::types::PciBusId;
 use tominer_hwmon::{
-    DevicePin, GpuBaselineSnapshot, GpuOcSpec, OcBackend, OcController, OcError, OcHelperRequest,
-    OcHelperResponse, HELPER_IPC_PROTOCOL_VERSION,
+    write_helper_frame, DevicePin, GpuBaselineSnapshot, GpuOcSpec, HelperFrameReader, OcBackend,
+    OcController, OcError, OcHelperRequest, OcHelperResponse, DEFAULT_MAX_FRAME_READ_DURATION,
+    HELPER_IPC_PROTOCOL_VERSION,
 };
 
 /// Maximum poll slice for read timeouts so shutdown signals are observed promptly
 /// even when `lease_duration` is long.
 const READ_POLL_SLICE: Duration = Duration::from_millis(200);
+
+/// Maximum total wall-clock time allowed to complete a single inbound IPC frame once its first
+/// byte arrives (further clamped to `lease_duration`).
+const MAX_FRAME_READ_DURATION: Duration = DEFAULT_MAX_FRAME_READ_DURATION;
+
+/// Shared bounded frame-read session loop used by both Unix domain socket and Windows Named Pipe
+/// transports, enforcing total per-frame deadlines, dead-man lease expiry, and prompt shutdown
+/// rollback even against slow 1-byte trickle clients.
+fn run_bounded_session_loop<S, FSet>(
+    stream: &mut S,
+    session: &mut SessionState,
+    lease_duration: Duration,
+    shutdown: &AtomicBool,
+    mut set_read_timeout: FSet,
+) where
+    S: Read + Write,
+    FSet: FnMut(&mut S, Duration) -> io::Result<()>,
+{
+    let max_frame_duration = lease_duration.min(MAX_FRAME_READ_DURATION);
+    let mut frame_reader = HelperFrameReader::new();
+    let mut last_activity = Instant::now();
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            tracing::info!("shutdown requested during active session; rolling back");
+            break;
+        }
+
+        let session_deadline = last_activity + lease_duration;
+        match frame_reader.read_frame_with_deadline::<_, OcHelperRequest, _, _>(
+            stream,
+            max_frame_duration,
+            session_deadline,
+            READ_POLL_SLICE,
+            &mut set_read_timeout,
+            || shutdown.load(Ordering::Acquire),
+        ) {
+            Ok(req) => {
+                last_activity = Instant::now();
+                let resp = session.handle_request(req);
+                if let Err(e) = write_helper_frame(stream, &resp) {
+                    tracing::debug!("failed to write helper response: {e}");
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
+                tracing::info!("shutdown requested during frame read; rolling back active OC");
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if shutdown.load(Ordering::Acquire) {
+                    tracing::info!("shutdown requested; rolling back active OC");
+                    break;
+                }
+                if frame_reader
+                    .frame_started_at()
+                    .is_some_and(|started| started.elapsed() >= max_frame_duration)
+                {
+                    tracing::warn!(
+                        max_frame_secs = max_frame_duration.as_secs_f64(),
+                        "slow IPC frame exceeded per-frame read deadline; rolling back active OC"
+                    );
+                    break;
+                }
+                if last_activity.elapsed() >= lease_duration {
+                    tracing::warn!(
+                        lease_secs = lease_duration.as_secs_f64(),
+                        "dead-man lease expired; rolling back active OC"
+                    );
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "client disconnected or sent invalid frame ({e}); rolling back active OC"
+                );
+                break;
+            }
+        }
+    }
+
+    session.rollback_all();
+}
 
 /// Maximum bounded write timeout for IPC responses so a stalled peer cannot wedge
 /// the helper or defeat dead-man lease rollback.
@@ -269,11 +360,11 @@ mod unix_impl {
     use std::path::{Component, Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use tominer_hwmon::{write_helper_frame, HelperFrameReader, OcBackend, OcHelperRequest};
+    use tominer_hwmon::OcBackend;
 
-    use super::{SessionState, READ_POLL_SLICE, WRITE_TIMEOUT};
+    use super::{run_bounded_session_loop, SessionState, READ_POLL_SLICE, WRITE_TIMEOUT};
     use crate::{OcHelperConfig, OcHelperError};
 
     /// Returns the effective UID of the current process.
@@ -776,52 +867,13 @@ mod unix_impl {
 
             let mut session =
                 SessionState::new(Arc::clone(&self.backend), self.config.state_dir.as_deref());
-            let mut frame_reader = HelperFrameReader::new();
-            let mut last_activity = Instant::now();
-
-            loop {
-                if shutdown.load(Ordering::Acquire) {
-                    tracing::info!("shutdown requested during active session; rolling back");
-                    break;
-                }
-
-                match frame_reader.read_frame::<_, OcHelperRequest>(&mut stream) {
-                    Ok(req) => {
-                        last_activity = Instant::now();
-                        let resp = session.handle_request(req);
-                        if let Err(e) = write_helper_frame(&mut stream, &resp) {
-                            tracing::debug!("failed to write helper response: {e}");
-                            break;
-                        }
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        if shutdown.load(Ordering::Acquire) {
-                            tracing::info!("shutdown requested; rolling back active OC");
-                            break;
-                        }
-                        if last_activity.elapsed() >= self.config.lease_duration {
-                            tracing::warn!(
-                                lease_secs = self.config.lease_duration.as_secs_f64(),
-                                "dead-man lease expired; rolling back active OC"
-                            );
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            "client disconnected or sent invalid frame ({e}); rolling back active OC"
-                        );
-                        break;
-                    }
-                }
-            }
-
-            session.rollback_all();
+            run_bounded_session_loop(
+                &mut stream,
+                &mut session,
+                self.config.lease_duration,
+                shutdown,
+                |s, timeout| s.set_read_timeout(Some(timeout)),
+            );
         }
     }
 
@@ -860,12 +912,12 @@ mod windows_impl {
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use tominer_hwmon::oc::helper_ipc::normalize_windows_pipe_name;
-    use tominer_hwmon::{write_helper_frame, HelperFrameReader, OcBackend, OcHelperRequest};
+    use tominer_hwmon::OcBackend;
 
-    use super::{SessionState, READ_POLL_SLICE, WRITE_TIMEOUT};
+    use super::{run_bounded_session_loop, SessionState, READ_POLL_SLICE, WRITE_TIMEOUT};
     use crate::{OcHelperConfig, OcHelperError};
 
     type Handle = *mut c_void;
@@ -1088,6 +1140,10 @@ mod windows_impl {
                 io_event,
                 read_timeout_ms: ms,
             })
+        }
+
+        fn set_read_timeout(&mut self, read_timeout: Duration) {
+            self.read_timeout_ms = read_timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
         }
 
         fn client_pid(&self) -> Option<u32> {
@@ -1445,52 +1501,16 @@ mod windows_impl {
 
             let mut session =
                 SessionState::new(Arc::clone(&self.backend), self.config.state_dir.as_deref());
-            let mut frame_reader = HelperFrameReader::new();
-            let mut last_activity = Instant::now();
-
-            loop {
-                if shutdown.load(Ordering::Acquire) {
-                    tracing::info!("shutdown requested during active session; rolling back");
-                    break;
-                }
-
-                match frame_reader.read_frame::<_, OcHelperRequest>(&mut stream) {
-                    Ok(req) => {
-                        last_activity = Instant::now();
-                        let resp = session.handle_request(req);
-                        if let Err(e) = write_helper_frame(&mut stream, &resp) {
-                            tracing::debug!("failed to write helper response: {e}");
-                            break;
-                        }
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        if shutdown.load(Ordering::Acquire) {
-                            tracing::info!("shutdown requested; rolling back active OC");
-                            break;
-                        }
-                        if last_activity.elapsed() >= self.config.lease_duration {
-                            tracing::warn!(
-                                lease_secs = self.config.lease_duration.as_secs_f64(),
-                                "dead-man lease expired; rolling back active OC"
-                            );
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            "client disconnected or sent invalid frame ({e}); rolling back active OC"
-                        );
-                        break;
-                    }
-                }
-            }
-
-            session.rollback_all();
+            run_bounded_session_loop(
+                &mut stream,
+                &mut session,
+                self.config.lease_duration,
+                shutdown,
+                |s, timeout| {
+                    s.set_read_timeout(timeout);
+                    Ok(())
+                },
+            );
         }
     }
 }

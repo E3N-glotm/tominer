@@ -93,9 +93,10 @@ impl HipApi {
 
         let mut last_err = String::from("unsupported OS for HIP");
         for path in candidates {
-            // SAFETY: Loading the AMD ROCm/Adrenalin HIP runtime shared library via `dlopen`.
+            // SAFETY: Loading the AMD ROCm/Adrenalin HIP runtime shared library via `dlopen`
+            // (or strictly from `System32` on Windows via `LOAD_LIBRARY_SEARCH_SYSTEM32`).
             // All symbols are verified individually with exact C signatures before invocation.
-            match unsafe { Library::new(path) } {
+            match unsafe { crate::load_system_library(path) } {
                 Ok(lib) => {
                     debug!(library = path, "Loaded AMD HIP runtime library");
                     return Self::from_library(Arc::new(lib), path.to_string());

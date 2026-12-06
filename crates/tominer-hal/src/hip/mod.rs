@@ -631,7 +631,8 @@ impl HipDevice {
                 g.remove(pos);
             }
         }
-        let _ = self.unload_module(module);
+        // SAFETY: `module` was just removed from `self.loaded_modules` so it is unloaded once.
+        let _ = unsafe { self.unload_module(module) };
     }
 }
 
@@ -649,7 +650,9 @@ impl Drop for HipDevice {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
         for m in mods {
-            let _ = self.unload_module(m);
+            // SAFETY: Device was synchronized above and `loaded_modules` drained; each `hipModule_t`
+            // is idle and unloaded exactly once.
+            let _ = unsafe { self.unload_module(m) };
         }
     }
 }
@@ -749,7 +752,7 @@ impl GpuDevice for HipDevice {
         })
     }
 
-    fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> {
+    unsafe fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> {
         if buf.ptr == 0 {
             return Ok(());
         }
@@ -792,7 +795,7 @@ impl GpuDevice for HipDevice {
         })
     }
 
-    fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError> {
+    unsafe fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError> {
         if buf.host_ptr.is_null() {
             return Ok(());
         }
@@ -854,7 +857,7 @@ impl GpuDevice for HipDevice {
         )
     }
 
-    fn memcpy_htod_async(
+    unsafe fn memcpy_htod_async(
         &self,
         dst: DeviceBuf,
         src: &[u8],
@@ -885,7 +888,7 @@ impl GpuDevice for HipDevice {
         )
     }
 
-    fn memcpy_dtoh_async(
+    unsafe fn memcpy_dtoh_async(
         &self,
         dst: &mut [u8],
         src: DeviceBuf,
@@ -962,10 +965,14 @@ impl GpuDevice for HipDevice {
             unsafe { (self.api.hip_module_load_data)(&mut module, code_obj.as_ptr().cast()) },
             "hipModuleLoadData",
         )?;
-        Ok(ModuleHandle(module as usize as u64))
+        let handle = ModuleHandle(module as usize as u64);
+        if let Ok(mut g) = self.loaded_modules.lock() {
+            g.push(handle);
+        }
+        Ok(handle)
     }
 
-    fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError> {
+    unsafe fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError> {
         if module.0 == 0 {
             return Ok(());
         }
@@ -1056,7 +1063,7 @@ impl GpuDevice for HipDevice {
         Ok(StreamHandle(stream as usize as u64))
     }
 
-    fn destroy_stream(&self, stream: StreamHandle) -> Result<(), HalError> {
+    unsafe fn destroy_stream(&self, stream: StreamHandle) -> Result<(), HalError> {
         if stream.0 == 0 {
             return Ok(());
         }
@@ -1117,7 +1124,7 @@ impl GpuDevice for HipDevice {
         Ok(EventHandle(event as usize as u64))
     }
 
-    fn destroy_event(&self, event: EventHandle) -> Result<(), HalError> {
+    unsafe fn destroy_event(&self, event: EventHandle) -> Result<(), HalError> {
         if event.0 == 0 {
             return Ok(());
         }
@@ -3957,7 +3964,8 @@ mod tests {
                 perm_a, perm_b, dense_a, dense_b, basis_a, basis_b, pairs_a, pairs_b, ring_dense,
                 ring_basis, cnt_dense, cnt_basis,
             ] {
-                dev.free_device(buf).unwrap();
+                // SAFETY: Stream was synchronized before reading results; each buffer is freed once.
+                unsafe { dev.free_device(buf).unwrap() };
             }
         }
 
@@ -4036,14 +4044,19 @@ mod tests {
             assert!(ths > 0.0);
 
             for buf in [ba, bb, pa, pb] {
-                dev.free_device(buf).unwrap();
+                // SAFETY: Stream `hi` was synchronized above; each benchmark buffer is freed once.
+                unsafe { dev.free_device(buf).unwrap() };
             }
         }
 
         for buf in [seed_a_buf, seed_b_buf, bound_buf, bench_ring, bench_cnt] {
-            dev.free_device(buf).unwrap();
+            // SAFETY: All device work on `lo`/`hi` has completed; each buffer is freed once.
+            unsafe { dev.free_device(buf).unwrap() };
         }
-        dev.destroy_stream(lo).unwrap();
-        dev.destroy_stream(hi).unwrap();
+        // SAFETY: Both streams are idle and destroyed once at test end.
+        unsafe {
+            dev.destroy_stream(lo).unwrap();
+            dev.destroy_stream(hi).unwrap();
+        }
     }
 }

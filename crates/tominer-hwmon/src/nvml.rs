@@ -1,13 +1,18 @@
 //! Zero-link `dlopen("libnvidia-ml.so.1")` / `"nvml.dll"` NVML telemetry and public OC backend.
 
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 
 use libloading::Library;
 use serde::{Deserialize, Serialize};
 use tominer_core::config::PowerLimit;
 use tominer_core::types::PciBusId;
 
+#[cfg(target_os = "linux")]
+use crate::nvml_memlock::verify_nvml_data_linux;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use crate::nvml_memlock::verify_nvml_symbol_linux;
+#[cfg(target_os = "windows")]
+use crate::nvml_memlock::verify_nvml_symbol_windows;
 
 pub type NvmlReturn = c_uint;
 pub type NvmlDevice = *mut c_void;
@@ -216,8 +221,9 @@ impl NvmlBackend {
         let mut loaded: Option<Library> = None;
         for name in candidates {
             let res = unsafe {
-                // SAFETY: Dynamically loading a standard vendor-provided NVML shared library by name.
-                Library::new(name)
+                // SAFETY: Dynamically loading a standard vendor-provided NVML shared library by
+                // name (restricted to `System32` on Windows via `LOAD_LIBRARY_SEARCH_SYSTEM32`).
+                crate::load_system_library(name)
             };
             if let Ok(lib) = res {
                 loaded = Some(lib);
@@ -809,11 +815,12 @@ impl NvmlBackend {
         if rc != NVML_SUCCESS || table_ptr.is_null() {
             return Err(format!("nvmlInternalGetExportTable failed with rc={rc}"));
         }
-        #[cfg(windows)]
-        let expected_lib = "nvml";
-        #[cfg(not(windows))]
-        let expected_lib = "libnvidia-ml";
-        verify_nvml_symbol_linux(table_ptr as usize, expected_lib)
+        #[cfg(target_os = "linux")]
+        verify_nvml_data_linux(table_ptr as usize, "libnvidia-ml").map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        verify_nvml_symbol_windows(table_ptr as usize, "nvml").map_err(|e| e.to_string())?;
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        verify_nvml_symbol_linux(table_ptr as usize, "libnvidia-ml")
             .map_err(|e| e.to_string())?;
         Ok(table_ptr)
     }
@@ -848,10 +855,7 @@ impl NvmlBackend {
         if rc != NVML_SUCCESS {
             return None;
         }
-        let raw = unsafe {
-            // SAFETY: `bus_id` is zero-initialized and populated as a NUL-terminated ASCII string by NVML.
-            CStr::from_ptr(info.bus_id.as_ptr()).to_string_lossy()
-        };
+        let raw = bounded_c_char_string(&info.bus_id);
         PciBusId::parse(&raw).ok()
     }
 
@@ -865,10 +869,7 @@ impl NvmlBackend {
         if rc != NVML_SUCCESS {
             return None;
         }
-        let s = unsafe {
-            // SAFETY: `buf` is zero-initialized and written by NVML as a NUL-terminated string.
-            CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
-        };
+        let s = bounded_c_char_string(&buf);
         (!s.is_empty()).then_some(s)
     }
 
@@ -882,10 +883,7 @@ impl NvmlBackend {
         if rc != NVML_SUCCESS {
             return None;
         }
-        let s = unsafe {
-            // SAFETY: `buf` is zero-initialized and written by NVML as a NUL-terminated string.
-            CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
-        };
+        let s = bounded_c_char_string(&buf);
         (!s.is_empty()).then_some(s)
     }
 
@@ -907,6 +905,14 @@ impl Drop for NvmlBackend {
             (self.syms.shutdown)()
         };
     }
+}
+
+/// Converts a fixed-capacity C `char` buffer to a Rust `String` stopping at the first NUL byte
+/// (or at `buf.len()` if the driver omitted NUL termination), never reading past `buf`.
+fn bounded_c_char_string(buf: &[c_char]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let bytes: Vec<u8> = buf[..len].iter().map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn rollback_baseline_with_syms(
@@ -1152,5 +1158,18 @@ mod tests {
         );
         assert_eq!(decode_nvml_pci_device_id(0x0000_10de), None);
         assert_eq!(decode_nvml_pci_device_id(0x2704_0000), None);
+    }
+
+    #[test]
+    fn bounded_c_char_string_stops_at_nul_and_buffer_cap() {
+        let with_nul: [c_char; 6] = [b'a' as c_char, b'b' as c_char, 0, b'z' as c_char, 0, 0];
+        assert_eq!(bounded_c_char_string(&with_nul), "ab");
+
+        // No NUL terminator anywhere in the buffer must never read out of bounds.
+        let no_nul: [c_char; 4] = [b'0' as c_char, b'1' as c_char, b'2' as c_char, b'3' as c_char];
+        assert_eq!(bounded_c_char_string(&no_nul), "0123");
+
+        let empty: [c_char; 3] = [0, b'x' as c_char, b'y' as c_char];
+        assert_eq!(bounded_c_char_string(&empty), "");
     }
 }

@@ -355,8 +355,10 @@ mod imp {
     impl Adl2Backend {
         pub fn try_open() -> Result<Option<Self>, Adl2Error> {
             let lib = unsafe {
-                // SAFETY: Dynamically loading standard AMD Windows display library (`atiadlxx.dll` / `atiadlxy.dll`).
-                Library::new("atiadlxx.dll").or_else(|_| Library::new("atiadlxy.dll"))
+                // SAFETY: Dynamically loading standard AMD Windows display library (`atiadlxx.dll`
+                // / `atiadlxy.dll`) strictly from `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`).
+                crate::load_system_library("atiadlxx.dll")
+                    .or_else(|_| crate::load_system_library("atiadlxy.dll"))
             }
             .map_err(|e| Adl2Error::Unavailable(e.to_string()))?;
 
@@ -474,14 +476,30 @@ mod imp {
                     code: rc,
                 });
             }
+            const MAX_ADL_ADAPTERS: usize = 256;
+
             if count <= 0 {
                 return Ok(Vec::new());
             }
+            let count_usize = usize::try_from(count).map_err(|_| Adl2Error::DriverError {
+                op: "ADL2_Adapter_NumberOfAdapters_Get",
+                code: count,
+            })?;
+            if count_usize > MAX_ADL_ADAPTERS {
+                return Err(Adl2Error::Unavailable(format!(
+                    "ADL2 reported implausible adapter count {count_usize} (max {MAX_ADL_ADAPTERS})"
+                )));
+            }
+            let buf_bytes = count_usize
+                .checked_mul(std::mem::size_of::<AdapterInfo>())
+                .and_then(|n| c_int::try_from(n).ok())
+                .ok_or_else(|| {
+                    Adl2Error::Unavailable("ADL2 adapter buffer byte length overflow".into())
+                })?;
 
-            let mut infos = vec![AdapterInfo::default(); count as usize];
-            let buf_bytes = (infos.len() * std::mem::size_of::<AdapterInfo>()) as c_int;
+            let mut infos = vec![AdapterInfo::default(); count_usize];
             let rc = unsafe {
-                // SAFETY: `infos` has capacity for `count` `AdapterInfo` structs and `buf_bytes` is its exact byte size.
+                // SAFETY: `infos` has capacity for `count_usize` `AdapterInfo` structs and `buf_bytes` is its exact byte size.
                 info_fn(self.context, infos.as_mut_ptr(), buf_bytes)
             };
             if rc != ADL_OK {

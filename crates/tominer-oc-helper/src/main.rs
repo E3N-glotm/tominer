@@ -134,8 +134,36 @@ fn install_signal_handlers() {
     }
 }
 
+/// Restricts Windows implicit DLL resolution to `System32` before any driver library loads.
+#[cfg(windows)]
+fn harden_windows_dll_search_order() {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    }
+    // SAFETY: Called once at process startup before spawning threads or loading driver DLLs.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+#[cfg(not(windows))]
+fn harden_windows_dll_search_order() {}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
 fn main() {
+    harden_windows_dll_search_order();
     let cli = Cli::parse();
+    init_tracing();
 
     install_signal_handlers();
 
@@ -201,19 +229,25 @@ mod tests {
         let cli = Cli::try_parse_from([
             "tominer-oc-helper",
             "--socket",
-            "/run/tominer/oc-helper.sock",
+            "/run/tominer-oc-helper/oc.sock",
             "--socket-mode",
             "0660",
             "--socket-group",
             "tominer",
             "--state-dir",
-            "/var/lib/tominer",
+            "/var/lib/tominer-oc-helper",
         ])
         .unwrap();
-        assert_eq!(cli.socket, PathBuf::from("/run/tominer/oc-helper.sock"));
+        assert_eq!(
+            cli.socket,
+            PathBuf::from(tominer_oc_helper::DEFAULT_SOCKET_PATH)
+        );
         assert_eq!(cli.socket_mode, 0o660);
         assert_eq!(cli.socket_group.as_deref(), Some("tominer"));
-        assert_eq!(cli.state_dir, Some(PathBuf::from("/var/lib/tominer")));
+        assert_eq!(
+            cli.state_dir,
+            Some(PathBuf::from("/var/lib/tominer-oc-helper"))
+        );
     }
 
     #[test]

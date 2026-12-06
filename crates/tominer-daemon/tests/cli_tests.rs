@@ -395,3 +395,39 @@ fn tune_invalid_loss_and_range_errors_exit_2() {
         );
     }
 }
+
+/// Implicit CWD `config.toml` auto-discovery is intentionally disabled so launching `tominer`
+/// inside an untrusted directory cannot silently hijack pool URLs, wallets, or hook scripts;
+/// callers must pass `-c`/`--config` (or `TOMINER_CONFIG`) explicitly.
+#[test]
+fn implicit_cwd_config_toml_is_not_auto_loaded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd_cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &cwd_cfg,
+        r#"
+schema_version = 1
+[pool]
+urls = ["stratum+tcp://127.0.0.1:3333"]
+user = "prl1qhijacked"
+[api]
+bind = "0"
+"#,
+    )
+    .unwrap();
+
+    // Running without `-c/--config` inside `tmp` fails with missing pool URL (Tier 1 exit 2)
+    // rather than silently loading `<cwd>/config.toml`.
+    let out = tominer_bin().current_dir(tmp.path()).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 (missing pool URL, CWD config ignored), stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("pool URL is required"),
+        "expected missing pool URL error, got: {stderr}"
+    );
+}

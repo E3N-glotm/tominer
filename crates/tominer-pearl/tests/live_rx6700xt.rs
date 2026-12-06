@@ -212,8 +212,11 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         "[live_rx6700xt] Step 5 PASS: live Stratum v2 mock pool accepted={accepted} rejected={rejected} rate={live_ths:.2} TH/s"
     );
 
-    dev.destroy_stream(shadow_stream).expect("destroy lo");
-    dev.destroy_stream(active_stream).expect("destroy hi");
+    // SAFETY: Streams are idle after test harness finishes and destroyed once.
+    unsafe {
+        dev.destroy_stream(shadow_stream).expect("destroy lo");
+        dev.destroy_stream(active_stream).expect("destroy hi");
+    }
 
     // 6. Assert 0 new comgr JIT files & 0 OpenCL/Rusticl in /proc/self/maps
     let final_cache_files = collect_files_recursive(cache_dir.path());
@@ -261,8 +264,12 @@ fn run_4pass_vram_check_hsaco(
         .collect();
     let flags_buf = dev.alloc_device(slab_count * 4, 64).expect("alloc flags");
     let zero_flags = vec![0u8; slab_count * 4];
-    dev.memcpy_htod_async(flags_buf, &zero_flags, stream)
-        .expect("zero flags");
+    // SAFETY: `zero_flags` remains alive past `stream_synchronize(stream)` below.
+    unsafe {
+        dev.memcpy_htod_async(flags_buf, &zero_flags, stream)
+            .expect("zero flags");
+    }
+    dev.stream_synchronize(stream).expect("sync zero flags");
 
     for pass in 0..4u32 {
         let mut word_base = 0u64;
@@ -323,11 +330,14 @@ fn run_4pass_vram_check_hsaco(
         .filter(|&e| e > 0)
         .count() as u32;
 
-    let _ = dev.free_device(flags_buf);
-    for slab in slabs {
-        let _ = dev.free_device(slab);
+    // SAFETY: Stream was synchronized above; each allocation and module is released once.
+    unsafe {
+        let _ = dev.free_device(flags_buf);
+        for slab in slabs {
+            let _ = dev.free_device(slab);
+        }
+        let _ = dev.unload_module(module);
     }
-    let _ = dev.unload_module(module);
     bad_count
 }
 

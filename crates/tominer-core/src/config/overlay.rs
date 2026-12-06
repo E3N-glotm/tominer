@@ -1,6 +1,7 @@
 //! Atomic `0600` persistence for `config.overlay.json` written by `PUT /config` and `/control/oc`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ pub const OVERLAY_FILENAME: &str = "config.overlay.json";
 pub const OVERLAY_SCHEMA_VERSION: u32 = 1;
 
 /// Pool/identity overrides stored in `config.overlay.json`'s `config` section.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayConfigSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pools: Option<Vec<String>>,
@@ -28,6 +29,17 @@ pub struct OverlayConfigSection {
     pub worker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+}
+
+impl fmt::Debug for OverlayConfigSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OverlayConfigSection")
+            .field("pools", &self.pools)
+            .field("user", &self.user)
+            .field("worker", &self.worker)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Fan control override stored inside an OC overlay entry.

@@ -1,12 +1,13 @@
 //! `TOMINER_*` environment variable loader for layer 4 of config precedence.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
-use crate::config::ConfigError;
+use crate::config::{redact_proxy_uri, ConfigError};
 
 /// Parsed `TOMINER_*` environment configuration values.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct EnvConfig {
     pub pools: Option<Vec<String>>,
     pub user: Option<String>,
@@ -92,6 +93,32 @@ pub struct EnvConfig {
     pub no_reset_on_exit: Option<bool>,
     pub iter_profile: Option<bool>,
     pub force_mclock_810: Option<bool>,
+}
+
+impl fmt::Debug for EnvConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvConfig")
+            .field("pools", &self.pools)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("worker", &self.worker)
+            .field("config_path", &self.config_path)
+            .field("devices", &self.devices)
+            .field("dns_over_https", &self.dns_over_https)
+            .field("doh_urls", &self.doh_urls)
+            .field("proxy", &self.proxy.as_deref().map(redact_proxy_uri))
+            .field("proxy_user", &self.proxy_user)
+            .field(
+                "proxy_pass",
+                &self.proxy_pass.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy_dns", &self.proxy_dns)
+            .field("api_bind", &self.api_bind)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_control", &self.api_control)
+            .field("state_dir", &self.state_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EnvConfig {

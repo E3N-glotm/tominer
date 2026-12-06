@@ -428,6 +428,122 @@ impl SpawnedWorker {
     }
 }
 
+/// Internal non-secret comma-separated marker listing CLI-sourced secret keys forwarded to the
+/// child worker via `TOMINER_*` env vars instead of child `argv` (preserving CLI precedence).
+pub const ENV_INTERNAL_CLI_SECRETS: &str = "TOMINER_INTERNAL_CLI_SECRETS";
+
+/// Strips secret-bearing CLI options (`-p`/`--password`, `--api-key`, `--proxy-pass`, and
+/// credential-bearing `--proxy`) from forwarded child-worker `argv`, returning sanitized args,
+/// `(env_key, env_value)` pairs (`TOMINER_PASSWORD`, `TOMINER_API_KEY`, `TOMINER_PROXY_PASS`,
+/// `TOMINER_PROXY`), and the non-secret promoted-key marker value.
+fn sanitize_worker_args_and_env<I>(
+    raw_args: I,
+) -> (
+    Vec<std::ffi::OsString>,
+    Vec<(&'static str, std::ffi::OsString)>,
+    String,
+)
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    use std::ffi::OsString;
+
+    let mut iter = raw_args.into_iter();
+    let mut clean_args = Vec::new();
+    let mut secret_envs: Vec<(&'static str, OsString)> = Vec::new();
+    let mut promoted: Vec<&'static str> = Vec::new();
+    let mut passthrough = false;
+
+    let mut record = |env_name: &'static str, marker: &'static str, val: OsString| {
+        if let Some((_, existing)) = secret_envs.iter_mut().find(|(k, _)| *k == env_name) {
+            *existing = val;
+        } else {
+            secret_envs.push((env_name, val));
+        }
+        if !promoted.contains(&marker) {
+            promoted.push(marker);
+        }
+    };
+
+    while let Some(arg) = iter.next() {
+        if passthrough {
+            clean_args.push(arg);
+            continue;
+        }
+        let Some(s) = arg.to_str() else {
+            clean_args.push(arg);
+            continue;
+        };
+        if s == "--" {
+            passthrough = true;
+            clean_args.push(arg);
+            continue;
+        }
+        if s == "-p" || s == "--password" {
+            if let Some(val) = iter.next() {
+                record("TOMINER_PASSWORD", "password", val);
+            }
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--password=") {
+            record("TOMINER_PASSWORD", "password", OsString::from(val));
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("-p=") {
+            record("TOMINER_PASSWORD", "password", OsString::from(val));
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("-p") {
+            if !val.is_empty() {
+                record("TOMINER_PASSWORD", "password", OsString::from(val));
+                continue;
+            }
+        }
+        if s == "--api-key" {
+            if let Some(val) = iter.next() {
+                record("TOMINER_API_KEY", "api_key", val);
+            }
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--api-key=") {
+            record("TOMINER_API_KEY", "api_key", OsString::from(val));
+            continue;
+        }
+        if s == "--proxy-pass" {
+            if let Some(val) = iter.next() {
+                record("TOMINER_PROXY_PASS", "proxy_pass", val);
+            }
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--proxy-pass=") {
+            record("TOMINER_PROXY_PASS", "proxy_pass", OsString::from(val));
+            continue;
+        }
+        if s == "--proxy" {
+            if let Some(val) = iter.next() {
+                if val.to_string_lossy().contains('@') {
+                    record("TOMINER_PROXY", "proxy", val);
+                } else {
+                    clean_args.push(arg);
+                    clean_args.push(val);
+                }
+            }
+            continue;
+        }
+        if let Some(val) = s.strip_prefix("--proxy=") {
+            if val.contains('@') {
+                record("TOMINER_PROXY", "proxy", OsString::from(val));
+            } else {
+                clean_args.push(arg);
+            }
+            continue;
+        }
+        clean_args.push(arg);
+    }
+
+    (clean_args, secret_envs, promoted.join(","))
+}
+
 /// Spawns a child worker process with OS-enforced parent-death binding and `PRLI` IPC.
 #[cfg(unix)]
 pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker> {
@@ -460,7 +576,17 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
     } else {
         Command::new(std::env::current_exe()?)
     };
-    cmd.args(std::env::args_os().skip(1));
+    let (worker_args, secret_envs, promoted_secrets) =
+        sanitize_worker_args_and_env(std::env::args_os().skip(1));
+    cmd.args(worker_args);
+    for (k, v) in secret_envs {
+        cmd.env(k, v);
+    }
+    if promoted_secrets.is_empty() {
+        cmd.env_remove(ENV_INTERNAL_CLI_SECRETS);
+    } else {
+        cmd.env(ENV_INTERNAL_CLI_SECRETS, promoted_secrets);
+    }
 
     cmd.env(ENV_INTERNAL_WORKER, "1")
         .env(ENV_INTERNAL_SUPERVISOR_PID, expected_parent_pid.to_string())
@@ -695,7 +821,17 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
 
     let job = windows_job::JobObjectGuard::create_kill_on_close()?;
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(std::env::args_os().skip(1));
+    let (worker_args, secret_envs, promoted_secrets) =
+        sanitize_worker_args_and_env(std::env::args_os().skip(1));
+    cmd.args(worker_args);
+    for (k, v) in secret_envs {
+        cmd.env(k, v);
+    }
+    if promoted_secrets.is_empty() {
+        cmd.env_remove(ENV_INTERNAL_CLI_SECRETS);
+    } else {
+        cmd.env(ENV_INTERNAL_CLI_SECRETS, promoted_secrets);
+    }
     cmd.env(ENV_INTERNAL_WORKER, "1")
         .env(ENV_INTERNAL_SUPERVISOR_PID, std::process::id().to_string())
         .env(ENV_INTERNAL_FAULT_REPORT_PATH, &spec.fault_report_path)
@@ -1044,4 +1180,76 @@ pub fn read_freeze_report_pci(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let report: FreezeReportFile = serde_json::from_str(&raw).ok()?;
     Some(report.pci)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_worker_args_and_env;
+    use std::ffi::OsString;
+
+    #[test]
+    fn sanitize_worker_args_strips_secrets_from_argv_into_env() {
+        let raw = [
+            "-o",
+            "stratum+ssl://pool.example:8048",
+            "-u",
+            "prl1qwallet",
+            "-p",
+            "top-secret-pass",
+            "--api-key=api-secret-123",
+            "--proxy-pass",
+            "proxy-secret-456",
+            "--proxy",
+            "socks5://alice:inline-secret@127.0.0.1:1080",
+            "--api-control",
+            "pause",
+        ]
+        .into_iter()
+        .map(OsString::from);
+
+        let (args, envs, marker) = sanitize_worker_args_and_env(raw);
+        let joined = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!joined.contains("top-secret-pass"), "{joined}");
+        assert!(!joined.contains("api-secret-123"), "{joined}");
+        assert!(!joined.contains("proxy-secret-456"), "{joined}");
+        assert!(!joined.contains("inline-secret"), "{joined}");
+        assert!(joined.contains("stratum+ssl://pool.example:8048"), "{joined}");
+        assert!(joined.contains("--api-control pause"), "{joined}");
+
+        let env_map: std::collections::HashMap<&str, String> = envs
+            .into_iter()
+            .map(|(k, v)| (k, v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(
+            env_map.get("TOMINER_PASSWORD").map(String::as_str),
+            Some("top-secret-pass")
+        );
+        assert_eq!(
+            env_map.get("TOMINER_API_KEY").map(String::as_str),
+            Some("api-secret-123")
+        );
+        assert_eq!(
+            env_map.get("TOMINER_PROXY_PASS").map(String::as_str),
+            Some("proxy-secret-456")
+        );
+        assert_eq!(
+            env_map.get("TOMINER_PROXY").map(String::as_str),
+            Some("socks5://alice:inline-secret@127.0.0.1:1080")
+        );
+        assert_eq!(marker, "password,api_key,proxy_pass,proxy");
+
+        // Credential-free --proxy remains in argv untouched.
+        let (plain_args, plain_envs, plain_marker) = sanitize_worker_args_and_env(
+            ["--proxy", "socks5://127.0.0.1:1080"]
+                .into_iter()
+                .map(OsString::from),
+        );
+        assert_eq!(plain_args.len(), 2);
+        assert!(plain_envs.is_empty());
+        assert!(plain_marker.is_empty());
+    }
 }

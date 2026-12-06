@@ -30,21 +30,27 @@ fn mock_backend_end_to_end_memory_quarantine_and_fault_injection() {
     // Device alloc + HtoD + DtoH + memset_d32
     let buf = dev.alloc_device(1024, 256).unwrap();
     let src = [0xabu8; 256];
-    dev.memcpy_htod_async(buf, &src, stream).unwrap();
     let mut dst = [0u8; 256];
-    dev.memcpy_dtoh_async(&mut dst, buf, stream).unwrap();
+    // SAFETY: `MockDevice` executes transfers synchronously and `src`/`dst` stay live until sync.
+    unsafe {
+        dev.memcpy_htod_async(buf, &src, stream).unwrap();
+        dev.memcpy_dtoh_async(&mut dst, buf, stream).unwrap();
+    }
+    dev.stream_synchronize(stream).unwrap();
     assert_eq!(dst, src);
 
     dev.memset_d32_async(buf, 0xdead_beef, 64, stream).unwrap();
     dev.memcpy_dtoh(&mut dst, buf).unwrap();
     assert_eq!(&dst[0..4], &0xdead_beefu32.to_le_bytes());
-    dev.free_device(buf).unwrap();
+    // SAFETY: All operations on `buf` completed; freed once.
+    unsafe { dev.free_device(buf).unwrap() };
 
     // Pinned mapped buffer
     let pinned = dev.alloc_pinned_mapped(64).unwrap();
     assert!(!pinned.is_null());
     assert_ne!(pinned.device_ptr, 0);
-    dev.free_pinned_mapped(pinned).unwrap();
+    // SAFETY: `pinned` has no live host slice or GPU references; freed once.
+    unsafe { dev.free_pinned_mapped(pinned).unwrap() };
 
     // AMD L2 persistence is a no-op returning Ok(0)
     assert_eq!(dev.configure_l2_persistence(stream, 0, 1024, 1.0).unwrap(), 0);
@@ -68,7 +74,8 @@ fn mock_backend_end_to_end_memory_quarantine_and_fault_injection() {
     ));
     fault_flag.store(false, Ordering::SeqCst);
 
-    dev.destroy_stream(stream).unwrap();
+    // SAFETY: `stream` is idle and destroyed once at test end.
+    unsafe { dev.destroy_stream(stream).unwrap() };
 }
 
 #[test]
@@ -148,16 +155,22 @@ fn live_rx6700xt_hip_smoke() {
     // Device memory round-trip + memset_d32
     let buf = dev.alloc_device(4096, 256).expect("alloc_device");
     let pattern: Vec<u8> = (0..4096u32).map(|i| (i & 0xff) as u8).collect();
-    dev.memcpy_htod_async(buf, &pattern, lo_stream)
-        .expect("htod_async");
+    // SAFETY: `pattern` lives past `stream_synchronize(hi_stream)` which waits on `prep_event`.
+    unsafe {
+        dev.memcpy_htod_async(buf, &pattern, lo_stream)
+            .expect("htod_async");
+    }
     let prep_event = dev.create_event(false).expect("create_event");
     dev.event_record(prep_event, lo_stream).expect("record");
     dev.stream_wait_event(hi_stream, prep_event)
         .expect("stream_wait_event");
 
     let mut readback = vec![0u8; 4096];
-    dev.memcpy_dtoh_async(&mut readback, buf, hi_stream)
-        .expect("dtoh_async");
+    // SAFETY: `readback` lives exclusively until `stream_synchronize(hi_stream)` below.
+    unsafe {
+        dev.memcpy_dtoh_async(&mut readback, buf, hi_stream)
+            .expect("dtoh_async");
+    }
     dev.stream_synchronize(hi_stream).expect("stream_sync");
     assert_eq!(readback, pattern);
 
@@ -166,13 +179,15 @@ fn live_rx6700xt_hip_smoke() {
     dev.stream_synchronize(hi_stream).expect("stream_sync");
     dev.memcpy_dtoh(&mut readback, buf).expect("dtoh");
     assert_eq!(&readback[0..4], &0x55aa_55aau32.to_le_bytes());
-    dev.free_device(buf).expect("free_device");
+    // SAFETY: Both streams synced before freeing `buf` once.
+    unsafe { dev.free_device(buf).expect("free_device") };
 
     // Coherent host-pinned mapped memory
     let pinned = dev.alloc_pinned_mapped(256).expect("alloc_pinned_mapped");
     assert!(!pinned.is_null());
     assert_ne!(pinned.device_ptr, 0);
-    dev.free_pinned_mapped(pinned).expect("free_pinned_mapped");
+    // SAFETY: `pinned` is unused and freed once.
+    unsafe { dev.free_pinned_mapped(pinned).expect("free_pinned_mapped") };
 
     // AdaptiveEventSync on live HIP event
     let hip_dev_concrete = tominer_hal::hip::HipBackend::load().unwrap();
@@ -191,8 +206,11 @@ fn live_rx6700xt_hip_smoke() {
     dev.event_record(sync_ev, hi_stream).expect("record");
     dev.event_synchronize(sync_ev).expect("sync");
     assert!(dev.event_query(sync_ev).expect("query"));
-    dev.destroy_event(sync_ev).expect("destroy_event");
-    dev.destroy_event(prep_event).expect("destroy_event");
+    // SAFETY: Events are completed and destroyed once.
+    unsafe {
+        dev.destroy_event(sync_ev).expect("destroy_event");
+        dev.destroy_event(prep_event).expect("destroy_event");
+    }
 
     // Verify HipExecutionGraph coherent cancel_epoch pointer is readable/writable
     let spec = GraphBuildSpec {
@@ -228,6 +246,9 @@ fn live_rx6700xt_hip_smoke() {
     };
     let _ = std::marker::PhantomData::<(Box<dyn EventSync>, Box<dyn ExecutionGraph>)>;
 
-    dev.destroy_stream(hi_stream).expect("destroy hi");
-    dev.destroy_stream(lo_stream).expect("destroy lo");
+    // SAFETY: Both streams are idle and destroyed once at test end.
+    unsafe {
+        dev.destroy_stream(hi_stream).expect("destroy hi");
+        dev.destroy_stream(lo_stream).expect("destroy lo");
+    }
 }

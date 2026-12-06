@@ -80,13 +80,13 @@ impl NvmlLibraryBounds {
     }
 }
 
-/// Parses executable (`r-xp` / `..x.`) memory mappings for `lib_path` from Linux `/proc/self/maps`.
-pub fn parse_proc_maps_exec_ranges(maps_content: &str, lib_path: &str) -> Vec<(usize, usize)> {
+fn parse_proc_maps_ranges_with_filter(
+    maps_content: &str,
+    lib_path: &str,
+    perms_ok: impl Fn(&str) -> bool,
+) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    let target_name = std::path::Path::new(lib_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(lib_path);
+    let target_name = std::path::Path::new(lib_path).file_name();
 
     for line in maps_content.lines() {
         let mut cols = line.split_whitespace();
@@ -96,7 +96,7 @@ pub fn parse_proc_maps_exec_ranges(maps_content: &str, lib_path: &str) -> Vec<(u
         let Some(perms) = cols.next() else {
             continue;
         };
-        if !perms.contains('x') {
+        if !perms_ok(perms) {
             continue;
         }
         // Skip offset, dev, inode; remaining tail is pathname (if present).
@@ -106,7 +106,9 @@ pub fn parse_proc_maps_exec_ranges(maps_content: &str, lib_path: &str) -> Vec<(u
         let Some(mapped_path) = cols.next() else {
             continue;
         };
-        if mapped_path != lib_path && !mapped_path.ends_with(target_name) {
+        let basename_matches = target_name.is_some()
+            && std::path::Path::new(mapped_path).file_name() == target_name;
+        if mapped_path != lib_path && !basename_matches {
             continue;
         }
         if let Some((start_s, end_s)) = addr_range.split_once('-') {
@@ -121,6 +123,18 @@ pub fn parse_proc_maps_exec_ranges(maps_content: &str, lib_path: &str) -> Vec<(u
         }
     }
     ranges
+}
+
+/// Parses executable (`r-xp` / `..x.`) memory mappings for `lib_path` from Linux `/proc/self/maps`.
+pub fn parse_proc_maps_exec_ranges(maps_content: &str, lib_path: &str) -> Vec<(usize, usize)> {
+    parse_proc_maps_ranges_with_filter(maps_content, lib_path, |perms| perms.contains('x'))
+}
+
+/// Parses readable (`r--p`, `rw-p`, `r-xp`, etc.) memory mappings for `lib_path` from Linux
+/// `/proc/self/maps`, suitable for verifying read-only or initialized data symbols such as
+/// `nvmlInternalGetExportTable` tables.
+pub fn parse_proc_maps_readable_ranges(maps_content: &str, lib_path: &str) -> Vec<(usize, usize)> {
+    parse_proc_maps_ranges_with_filter(maps_content, lib_path, |perms| perms.starts_with('r'))
 }
 
 /// Verifies that `fn_addr` lies within `bounds.exec_ranges`.
@@ -150,7 +164,31 @@ pub fn verify_nvml_symbol_linux(
     fn_addr: usize,
     expected_lib_substr: &str,
 ) -> Result<NvmlLibraryBounds, MemLockError> {
-    if fn_addr == 0 {
+    verify_nvml_addr_linux(fn_addr, expected_lib_substr, parse_proc_maps_exec_ranges)
+}
+
+/// Verifies on Linux via `dladdr()` + `/proc/self/maps` that a data pointer (such as an export
+/// table returned by `nvmlInternalGetExportTable`) resides inside a readable mapping (`r--p`,
+/// `rw-p`, or `r-xp`) of the expected `libnvidia-ml` shared library.
+#[cfg(target_os = "linux")]
+pub fn verify_nvml_data_linux(
+    data_addr: usize,
+    expected_lib_substr: &str,
+) -> Result<NvmlLibraryBounds, MemLockError> {
+    verify_nvml_addr_linux(
+        data_addr,
+        expected_lib_substr,
+        parse_proc_maps_readable_ranges,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn verify_nvml_addr_linux(
+    addr: usize,
+    expected_lib_substr: &str,
+    parse_ranges: fn(&str, &str) -> Vec<(usize, usize)>,
+) -> Result<NvmlLibraryBounds, MemLockError> {
+    if addr == 0 {
         return Err(MemLockError::DladdrFailed);
     }
 
@@ -159,9 +197,9 @@ pub fn verify_nvml_symbol_linux(
         std::mem::zeroed()
     };
     let rc = unsafe {
-        // SAFETY: `fn_addr` is non-zero and `dladdr` only inspects ELF symbol tables without
+        // SAFETY: `addr` is non-zero and `dladdr` only inspects ELF symbol tables without
         // dereferencing the pointer as Rust data; `info` points to writable stack storage.
-        libc::dladdr(fn_addr as *const std::ffi::c_void, &mut info)
+        libc::dladdr(addr as *const std::ffi::c_void, &mut info)
     };
     if rc == 0 || info.dli_fname.is_null() {
         return Err(MemLockError::DladdrFailed);
@@ -176,19 +214,19 @@ pub fn verify_nvml_symbol_linux(
 
     if !lib_path.contains(expected_lib_substr) {
         return Err(MemLockError::FunctionOutsideLibrary {
-            addr: fn_addr,
+            addr,
             lib: lib_path,
         });
     }
 
     let maps = fs::read_to_string("/proc/self/maps")
         .map_err(|e| MemLockError::ProcMapsFailed(e.to_string()))?;
-    let exec_ranges = parse_proc_maps_exec_ranges(&maps, &lib_path);
+    let ranges = parse_ranges(&maps, &lib_path);
     let bounds = NvmlLibraryBounds {
         lib_path,
-        exec_ranges,
+        exec_ranges: ranges,
     };
-    verify_fn_in_library_bounds(fn_addr, &bounds)?;
+    verify_fn_in_library_bounds(addr, &bounds)?;
     Ok(bounds)
 }
 
@@ -1048,5 +1086,29 @@ mod tests {
             mgr.apply_mem_lock_with_policy(&io2, &pci, 810, false),
             Err(MemLockError::Linux810BlockedWithoutForce)
         );
+    }
+
+    #[test]
+    fn proc_maps_readable_ranges_accept_ro_rw_rx_and_reject_guard_or_spoofed_lib() {
+        let maps = "\
+7f0000100000-7f0000120000 r--p 00000000 08:01 123 /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+7f0000120000-7f0000180000 r-xp 00020000 08:01 123 /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+7f0000180000-7f0000190000 ---p 00080000 08:01 123 /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+7f0000190000-7f00001a0000 rw-p 00090000 08:01 123 /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1
+7f0000200000-7f0000210000 r--p 00000000 08:01 999 /tmp/evil-libnvidia-ml.so.1
+";
+        let lib = "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1";
+        let readable = parse_proc_maps_readable_ranges(maps, lib);
+        assert_eq!(
+            readable,
+            vec![
+                (0x7f00_0010_0000, 0x7f00_0012_0000),
+                (0x7f00_0012_0000, 0x7f00_0018_0000),
+                (0x7f00_0019_0000, 0x7f00_001a_0000),
+            ]
+        );
+        // Executable-only parser still restricts to r-xp.
+        let exec = parse_proc_maps_exec_ranges(maps, lib);
+        assert_eq!(exec, vec![(0x7f00_0012_0000, 0x7f00_0018_0000)]);
     }
 }

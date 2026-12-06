@@ -314,8 +314,11 @@ where
 
     f(&label, dev.as_ref(), lane.as_ref(), shadow_stream, active_stream);
 
-    dev.destroy_stream(shadow_stream).expect("destroy lo");
-    dev.destroy_stream(active_stream).expect("destroy hi");
+    // SAFETY: Streams are idle after test closure returns and destroyed once.
+    unsafe {
+        dev.destroy_stream(shadow_stream).expect("destroy lo");
+        dev.destroy_stream(active_stream).expect("destroy hi");
+    }
     true
 }
 
@@ -350,8 +353,11 @@ where
 
     f(&label, dev.as_ref(), lane.as_ref(), shadow_stream, active_stream);
 
-    dev.destroy_stream(shadow_stream).expect("destroy lo");
-    dev.destroy_stream(active_stream).expect("destroy hi");
+    // SAFETY: Streams are idle after test closure returns and destroyed once.
+    unsafe {
+        dev.destroy_stream(shadow_stream).expect("destroy lo");
+        dev.destroy_stream(active_stream).expect("destroy hi");
+    }
     true
 }
 

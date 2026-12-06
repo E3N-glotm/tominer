@@ -159,7 +159,7 @@ Create a schema-validated configuration file non-interactively (written with `06
   --worker rig0
 ```
 
-Launch with config discovery (`./config.toml`, `/etc/tominer/config.toml` on Linux, `%ProgramData%\tominer\config.toml` on Windows) or pass `-c`:
+Launch by passing `-c` / `--config` (or setting `TOMINER_CONFIG`; implicit `config.toml` auto-discovery is disabled to avoid hijacking in shared working directories):
 
 ```bash
 ./tominer -c config.toml

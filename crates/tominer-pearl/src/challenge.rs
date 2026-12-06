@@ -310,23 +310,27 @@ impl GpuChallengeRunner {
                     }
                 }
                 let _ = self.dev.stream_synchronize(self.stream);
-                if let Some(ev) = self.done_event.take() {
-                    let _ = self.dev.destroy_event(ev);
-                }
-                if let Some(buf) = self.out_hash_buf.take() {
-                    let _ = self.dev.free_device(buf);
-                }
-                if let Some(buf) = self.out_nonce_buf.take() {
-                    let _ = self.dev.free_device(buf);
-                }
-                if let Some(buf) = self.found_buf.take() {
-                    let _ = self.dev.free_device(buf);
-                }
-                if let Some(buf) = self.cancel_pinned.take() {
-                    let _ = self.dev.free_pinned_mapped(buf);
-                }
-                if let Some(buf) = self.seed_buf.take() {
-                    let _ = self.dev.free_device(buf);
+                // SAFETY: `self.stream` was synchronized above; each `Option::take` ensures
+                // every handle owned by `ChallengeGpuResources` is released at most once.
+                unsafe {
+                    if let Some(ev) = self.done_event.take() {
+                        let _ = self.dev.destroy_event(ev);
+                    }
+                    if let Some(buf) = self.out_hash_buf.take() {
+                        let _ = self.dev.free_device(buf);
+                    }
+                    if let Some(buf) = self.out_nonce_buf.take() {
+                        let _ = self.dev.free_device(buf);
+                    }
+                    if let Some(buf) = self.found_buf.take() {
+                        let _ = self.dev.free_device(buf);
+                    }
+                    if let Some(buf) = self.cancel_pinned.take() {
+                        let _ = self.dev.free_pinned_mapped(buf);
+                    }
+                    if let Some(buf) = self.seed_buf.take() {
+                        let _ = self.dev.free_device(buf);
+                    }
                 }
             }
         }

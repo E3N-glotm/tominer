@@ -38,17 +38,20 @@ fn validate_prlkb_magic(path: &Path, bytes: &[u8]) {
     }
 }
 
-fn embed_vendor_bundle(
-    vendor_label: &str,
-    env_var: &str,
-    cfg_flag: &str,
-    out_filename: &str,
-    default_dir: &Path,
-    default_filename: &str,
-    out_dir: &Path,
+struct VendorBundleSpec<'a> {
+    vendor_label: &'a str,
+    env_var: &'a str,
+    cfg_flag: &'a str,
+    out_filename: &'a str,
+    default_dir: &'a Path,
+    default_filename: &'a str,
+    out_dir: &'a Path,
     zstd_level: i32,
-) -> (bool, bool) {
-    let selection = resolve_bundle_selection(env_var, default_dir, default_filename);
+}
+
+fn embed_vendor_bundle(spec: &VendorBundleSpec<'_>) -> (bool, bool) {
+    let selection =
+        resolve_bundle_selection(spec.env_var, spec.default_dir, spec.default_filename);
     let (path, is_explicit) = match selection {
         BundleSelection::Disabled => return (false, true),
         BundleSelection::Explicit(p) => (p, true),
@@ -60,13 +63,17 @@ fn embed_vendor_bundle(
     if !path.is_file() {
         if is_explicit {
             panic!(
-                "self-contained build error: {env_var}='{}' does not exist",
+                "self-contained build error: {}='{}' does not exist",
+                spec.env_var,
                 path.display()
             );
         }
         println!(
-            "cargo:warning=self-contained: {vendor_label} bundle '{}' not found; skipping {vendor_label} embedding (set {env_var}=none to silence)",
-            path.display()
+            "cargo:warning=self-contained: {} bundle '{}' not found; skipping {} embedding (set {}=none to silence)",
+            spec.vendor_label,
+            path.display(),
+            spec.vendor_label,
+            spec.env_var,
         );
         return (false, false);
     }
@@ -79,14 +86,14 @@ fn embed_vendor_bundle(
     });
     validate_prlkb_magic(&path, &raw);
 
-    let compressed = zstd::bulk::compress(&raw, zstd_level).unwrap_or_else(|e| {
+    let compressed = zstd::bulk::compress(&raw, spec.zstd_level).unwrap_or_else(|e| {
         panic!(
             "self-contained build error: failed to zstd-compress '{}': {e}",
             path.display()
         )
     });
 
-    let dst = out_dir.join(out_filename);
+    let dst = spec.out_dir.join(spec.out_filename);
     fs::write(&dst, &compressed).unwrap_or_else(|e| {
         panic!(
             "self-contained build error: failed to write '{}': {e}",
@@ -94,7 +101,7 @@ fn embed_vendor_bundle(
         )
     });
 
-    println!("cargo:rustc-cfg={cfg_flag}");
+    println!("cargo:rustc-cfg={}", spec.cfg_flag);
     (true, false)
 }
 
@@ -150,27 +157,27 @@ fn main() {
     let is_release = env::var("PROFILE").as_deref() == Ok("release");
     let zstd_level = if is_release { 19 } else { 3 };
 
-    let (cuda_embedded, cuda_disabled) = embed_vendor_bundle(
-        "NVIDIA CUDA",
-        "TOMINER_EMBED_CUDA_PRLKB",
-        "has_embedded_cuda_prlkb",
-        "embedded_cuda.prlkb.zst",
-        &default_dir,
-        "tominer-cuda.prlkb",
-        &out_dir,
+    let (cuda_embedded, cuda_disabled) = embed_vendor_bundle(&VendorBundleSpec {
+        vendor_label: "NVIDIA CUDA",
+        env_var: "TOMINER_EMBED_CUDA_PRLKB",
+        cfg_flag: "has_embedded_cuda_prlkb",
+        out_filename: "embedded_cuda.prlkb.zst",
+        default_dir: &default_dir,
+        default_filename: "tominer-cuda.prlkb",
+        out_dir: &out_dir,
         zstd_level,
-    );
+    });
 
-    let (hip_embedded, hip_disabled) = embed_vendor_bundle(
-        "AMD HIP",
-        "TOMINER_EMBED_HIP_PRLKB",
-        "has_embedded_hip_prlkb",
-        "embedded_hip.prlkb.zst",
-        &default_dir,
-        "tominer-hip.prlkb",
-        &out_dir,
+    let (hip_embedded, hip_disabled) = embed_vendor_bundle(&VendorBundleSpec {
+        vendor_label: "AMD HIP",
+        env_var: "TOMINER_EMBED_HIP_PRLKB",
+        cfg_flag: "has_embedded_hip_prlkb",
+        out_filename: "embedded_hip.prlkb.zst",
+        default_dir: &default_dir,
+        default_filename: "tominer-hip.prlkb",
+        out_dir: &out_dir,
         zstd_level,
-    );
+    });
 
     if !cuda_embedded && !hip_embedded && !(cuda_disabled && hip_disabled) {
         if is_release {

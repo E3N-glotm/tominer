@@ -167,7 +167,7 @@ pub fn leading_zero_bits(bytes: &[u8; 32]) -> u64 {
 }
 
 /// Configuration for a single Stratum connection session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionConfig {
     pub identity: PoolIdentity,
     pub password: String,
@@ -183,6 +183,27 @@ pub struct SessionConfig {
     pub max_difficulty: Option<f64>,
     pub diff_factor: Option<f64>,
     pub share_writer: ShareWriterConfig,
+}
+
+impl std::fmt::Debug for SessionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionConfig")
+            .field("identity", &self.identity)
+            .field("password", &"[REDACTED]")
+            .field("agent", &self.agent)
+            .field("legacy_auth", &self.legacy_auth)
+            .field("preferred_dialect", &self.preferred_dialect)
+            .field("job_timeout", &self.job_timeout)
+            .field("keepalive", &self.keepalive)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .field("report_stats", &self.report_stats)
+            .field("stats_interval", &self.stats_interval)
+            .field("auth_timeout", &self.auth_timeout)
+            .field("max_difficulty", &self.max_difficulty)
+            .field("diff_factor", &self.diff_factor)
+            .field("share_writer", &self.share_writer)
+            .finish()
+    }
 }
 
 impl SessionConfig {

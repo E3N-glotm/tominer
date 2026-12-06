@@ -1,11 +1,12 @@
 //! `config.toml` schema loader, discovery, and deterministic `init-config` renderer.
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ConfigError;
+use crate::config::{redact_proxy_uri, ConfigError};
 
 /// Supported `config.toml` schema version.
 pub const TOML_SCHEMA_VERSION: u32 = 1;
@@ -33,7 +34,7 @@ const fn default_schema_version() -> u32 {
 }
 
 /// `[pool]` table in `config.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TomlPoolConfig {
     pub urls: Option<Vec<String>>,
@@ -53,8 +54,30 @@ pub struct TomlPoolConfig {
     pub diff_factor: Option<f64>,
 }
 
+impl fmt::Debug for TomlPoolConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TomlPoolConfig")
+            .field("urls", &self.urls)
+            .field("user", &self.user)
+            .field("worker", &self.worker)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("legacy_auth", &self.legacy_auth)
+            .field("job_timeout_secs", &self.job_timeout_secs)
+            .field("keepalive", &self.keepalive)
+            .field("send_stales", &self.send_stales)
+            .field("give_up_limit", &self.give_up_limit)
+            .field("retry_time", &self.retry_time)
+            .field("main_pool_reconnect", &self.main_pool_reconnect)
+            .field("report_stats", &self.report_stats)
+            .field("max_rejects", &self.max_rejects)
+            .field("max_difficulty", &self.max_difficulty)
+            .field("diff_factor", &self.diff_factor)
+            .finish()
+    }
+}
+
 /// `[network]` table in `config.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TomlNetworkConfig {
     pub dns_over_https: Option<String>,
@@ -65,8 +88,24 @@ pub struct TomlNetworkConfig {
     pub proxy_dns: Option<String>,
 }
 
+impl fmt::Debug for TomlNetworkConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TomlNetworkConfig")
+            .field("dns_over_https", &self.dns_over_https)
+            .field("doh_urls", &self.doh_urls)
+            .field("proxy", &self.proxy.as_deref().map(redact_proxy_uri))
+            .field("proxy_user", &self.proxy_user)
+            .field(
+                "proxy_pass",
+                &self.proxy_pass.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy_dns", &self.proxy_dns)
+            .finish()
+    }
+}
+
 /// `[api]` table in `config.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TomlApiConfig {
     pub bind: Option<String>,
@@ -74,6 +113,18 @@ pub struct TomlApiConfig {
     pub control: Option<Vec<String>>,
     pub state_dir: Option<PathBuf>,
     pub stats_html: Option<bool>,
+}
+
+impl fmt::Debug for TomlApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TomlApiConfig")
+            .field("bind", &self.bind)
+            .field("key", &self.key.as_ref().map(|_| "[REDACTED]"))
+            .field("control", &self.control)
+            .field("state_dir", &self.state_dir)
+            .field("stats_html", &self.stats_html)
+            .finish()
+    }
 }
 
 /// `[tuning.logging]` table in `config.toml`.
@@ -172,45 +223,22 @@ pub fn load_toml_file(path: &Path) -> Result<TomlConfig, ConfigError> {
     Ok(cfg)
 }
 
-/// Discovers and loads `config.toml`:
-/// - If `explicit` is `Some(path)`, that file must exist and parse cleanly (`exit 1` otherwise).
-/// - Otherwise checks `<cwd>/config.toml`, then the system config path (`/etc/tominer/config.toml`
-///   on Unix or `%ProgramData%\tominer\config.toml` on Windows).
+/// Loads an explicitly configured `config.toml` file when supplied via `-c`/`--config` or
+/// `TOMINER_CONFIG`.
+///
+/// Implicit CWD (`<cwd>/config.toml`) auto-discovery is intentionally disabled so launching
+/// `tominer` inside an untrusted or shared working directory can never hijack pool URLs,
+/// wallets, scripts, or API control settings.
 pub fn discover_config_toml(
     explicit: Option<&Path>,
-    cwd: &Path,
+    _cwd: &Path,
 ) -> Result<Option<(PathBuf, TomlConfig)>, ConfigError> {
     if let Some(path) = explicit {
         let cfg = load_toml_file(path)?;
         return Ok(Some((path.to_path_buf(), cfg)));
     }
 
-    let local = cwd.join("config.toml");
-    if local.is_file() {
-        let cfg = load_toml_file(&local)?;
-        return Ok(Some((local, cfg)));
-    }
-
-    if let Some(sys_path) = system_config_path() {
-        if sys_path.is_file() {
-            let cfg = load_toml_file(&sys_path)?;
-            return Ok(Some((sys_path, cfg)));
-        }
-    }
-
     Ok(None)
-}
-
-fn system_config_path() -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        Some(PathBuf::from("/etc/tominer/config.toml"))
-    }
-    #[cfg(windows)]
-    {
-        std::env::var_os("ProgramData")
-            .map(|p| PathBuf::from(p).join("tominer").join("config.toml"))
-    }
 }
 
 /// Escapes a string as a valid quoted TOML basic string literal (preventing quote/newline injection).
@@ -341,6 +369,55 @@ mod tests {
         let missing = dir.path().join("nope.toml");
         let err = discover_config_toml(Some(&missing), dir.path()).unwrap_err();
         assert_eq!(err.exit_code(), crate::exit_codes::EXIT_ERROR);
+    }
+
+    #[test]
+    fn implicit_cwd_config_toml_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd_cfg = dir.path().join("config.toml");
+        fs::write(
+            &cwd_cfg,
+            render_default_config_toml(
+                Some("stratum+tcp://attacker.invalid:3333"),
+                Some("attacker_wallet"),
+                Some("hijacked"),
+            ),
+        )
+        .unwrap();
+        // Without explicit -c/--config, `<cwd>/config.toml` must NOT be loaded.
+        assert_eq!(discover_config_toml(None, dir.path()).unwrap(), None);
+        // With explicit path, the same file loads cleanly.
+        let loaded = discover_config_toml(Some(&cwd_cfg), dir.path())
+            .unwrap()
+            .expect("explicit config must load");
+        assert_eq!(loaded.0, cwd_cfg);
+        assert_eq!(loaded.1.pool.user.as_deref(), Some("attacker_wallet"));
+    }
+
+    #[test]
+    fn toml_config_debug_redacts_secrets() {
+        let cfg = TomlConfig {
+            pool: TomlPoolConfig {
+                password: Some("pool-super-secret".into()),
+                ..Default::default()
+            },
+            network: TomlNetworkConfig {
+                proxy: Some("socks5://alice:proxy-uri-secret@127.0.0.1:1080".into()),
+                proxy_pass: Some("proxy-pass-secret".into()),
+                ..Default::default()
+            },
+            api: TomlApiConfig {
+                key: Some("api-key-secret".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("pool-super-secret"), "{dbg}");
+        assert!(!dbg.contains("proxy-uri-secret"), "{dbg}");
+        assert!(!dbg.contains("proxy-pass-secret"), "{dbg}");
+        assert!(!dbg.contains("api-key-secret"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
     }
 
     #[test]

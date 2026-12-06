@@ -2,7 +2,6 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 
-use bincode::Options;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_big_array::BigArray;
 use thiserror::Error;
@@ -212,12 +211,13 @@ pub enum IpcError {
     Io(#[from] std::io::Error),
 }
 
-/// Encodes an [`IpcEnvelope`] into a framed little-endian `PRLI` byte vector.
+/// Encodes an [`IpcEnvelope`] into a framed little-endian `PRLI` byte vector
+/// with a bounded UTF-8 JSON payload.
 pub fn encode_frame<T: Serialize>(
     envelope: &IpcEnvelope<T>,
     flags: u16,
 ) -> Result<Vec<u8>, IpcError> {
-    let payload = bincode::serialize(envelope).map_err(|e| IpcError::Encode(e.to_string()))?;
+    let payload = serde_json::to_vec(envelope).map_err(|e| IpcError::Encode(e.to_string()))?;
     if payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(IpcError::FrameTooLarge { len: payload.len() });
     }
@@ -257,19 +257,14 @@ pub fn decode_frame_header(header: &[u8; IPC_HEADER_BYTES]) -> Result<IpcFrameHe
     })
 }
 
-/// Decodes a `bincode`-serialized [`IpcEnvelope`] payload with a strict allocation limit.
+/// Decodes a JSON-serialized [`IpcEnvelope`] payload after enforcing [`MAX_IPC_FRAME_BYTES`].
 pub fn decode_frame_payload<T: DeserializeOwned>(
     payload: &[u8],
 ) -> Result<IpcEnvelope<T>, IpcError> {
     if payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(IpcError::FrameTooLarge { len: payload.len() });
     }
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .with_limit(MAX_IPC_FRAME_BYTES as u64)
-        .deserialize(payload)
-        .map_err(|e| IpcError::Decode(e.to_string()))
+    serde_json::from_slice(payload).map_err(|e| IpcError::Decode(e.to_string()))
 }
 
 /// Writes a framed `PRLI` message to `writer` and flushes it.
@@ -482,16 +477,25 @@ mod tests {
     }
 
     #[test]
-    fn payload_decoder_rejects_malicious_huge_length_prefix_without_oom() {
-        // Craft a tiny payload claiming a multi-gigabyte string inside IpcEnvelope<SupervisorToWorker>.
+    fn payload_decoder_rejects_oversized_and_malformed_payloads() {
+        // Legacy/crafted binary bytes must be cleanly rejected as decode errors.
         let mut crafted = Vec::new();
-        crafted.extend_from_slice(&1u64.to_le_bytes()); // seq
-        crafted.extend_from_slice(&2u64.to_le_bytes()); // sent_at_ms
-        crafted.extend_from_slice(&1u32.to_le_bytes()); // AssignJob variant index
-        crafted.extend_from_slice(&1u64.to_le_bytes()); // job_generation
-        crafted.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // huge job_id String length
+        crafted.extend_from_slice(&1u64.to_le_bytes());
+        crafted.extend_from_slice(&2u64.to_le_bytes());
+        crafted.extend_from_slice(&1u32.to_le_bytes());
+        crafted.extend_from_slice(&(u64::MAX / 2).to_le_bytes());
         let err = decode_frame_payload::<SupervisorToWorker>(&crafted).unwrap_err();
         assert!(matches!(err, IpcError::Decode(_)));
+
+        // Deeply nested JSON is rejected by serde_json's recursion limit without stack overflow.
+        let deep = "[".repeat(256) + &"]".repeat(256);
+        let err = decode_frame_payload::<SupervisorToWorker>(deep.as_bytes()).unwrap_err();
+        assert!(matches!(err, IpcError::Decode(_)));
+
+        // Payloads exceeding MAX_IPC_FRAME_BYTES are rejected before invoking the parser.
+        let oversized = vec![b' '; MAX_IPC_FRAME_BYTES + 1];
+        let err = decode_frame_payload::<SupervisorToWorker>(&oversized).unwrap_err();
+        assert!(matches!(err, IpcError::FrameTooLarge { .. }));
     }
 
     enum ReadStep {

@@ -662,7 +662,8 @@ impl<'a> DeviceBufGuard<'a> {
 impl Drop for DeviceBufGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.dev.free_device(self.buf);
+            // SAFETY: RAII guard uniquely owns `self.buf`; freed once on rollback/drop.
+            let _ = unsafe { self.dev.free_device(self.buf) };
         }
     }
 }
@@ -692,7 +693,8 @@ impl<'a> PinnedBufGuard<'a> {
 impl Drop for PinnedBufGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.dev.free_pinned_mapped(self.buf);
+            // SAFETY: RAII guard uniquely owns `self.buf`; freed once on rollback/drop.
+            let _ = unsafe { self.dev.free_pinned_mapped(self.buf) };
         }
     }
 }
@@ -722,7 +724,8 @@ impl<'a> EventGuard<'a> {
 impl Drop for EventGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.dev.destroy_event(self.ev);
+            // SAFETY: RAII guard uniquely owns `self.ev`; destroyed once on rollback/drop.
+            let _ = unsafe { self.dev.destroy_event(self.ev) };
         }
     }
 }
@@ -752,7 +755,8 @@ impl<'a> StreamGuard<'a> {
 impl Drop for StreamGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.dev.destroy_stream(self.stream);
+            // SAFETY: RAII guard uniquely owns `self.stream`; destroyed once on rollback/drop.
+            let _ = unsafe { self.dev.destroy_stream(self.stream) };
         }
     }
 }
@@ -816,17 +820,20 @@ impl CompactSlotBufs {
     }
 
     fn free_all(self, dev: &dyn GpuDevice) {
-        let _ = dev.destroy_event(self.prep_done);
-        let _ = dev.free_pinned_mapped(self.hit_count_pinned);
-        let _ = dev.free_device(self.hit_count_buf);
-        let _ = dev.free_device(self.hit_ring_buf);
-        let _ = dev.free_pinned_mapped(self.nonces_pinned);
-        let _ = dev.free_pinned_mapped(self.seeds_a_pinned);
-        let _ = dev.free_device(self.nonces_dev);
-        let _ = dev.free_device(self.seeds_a_dev);
-        let _ = dev.free_device(self.schedule_joint_buf);
-        let _ = dev.free_device(self.pairs_a_buf);
-        let _ = dev.free_device(self.u_a_buf);
+        // SAFETY: Caller synchronized streams before consuming `self`; handles released once.
+        unsafe {
+            let _ = dev.destroy_event(self.prep_done);
+            let _ = dev.free_pinned_mapped(self.hit_count_pinned);
+            let _ = dev.free_device(self.hit_count_buf);
+            let _ = dev.free_device(self.hit_ring_buf);
+            let _ = dev.free_pinned_mapped(self.nonces_pinned);
+            let _ = dev.free_pinned_mapped(self.seeds_a_pinned);
+            let _ = dev.free_device(self.nonces_dev);
+            let _ = dev.free_device(self.seeds_a_dev);
+            let _ = dev.free_device(self.schedule_joint_buf);
+            let _ = dev.free_device(self.pairs_a_buf);
+            let _ = dev.free_device(self.u_a_buf);
+        }
     }
 }
 
@@ -1071,8 +1078,12 @@ impl Compact128JobState {
         }
 
         if !is_mock_dev(dev) {
-            dev.memcpy_htod_async(s.seeds_a_dev, seed_slice, shadow_stream)?;
-            dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+            // SAFETY: `seed_slice` and `nonce_slice` back persistent slot-owned `PinnedBuf`s
+            // (`seeds_a_pinned`, `nonces_pinned`) that stay live until `prep_done` / slot reuse.
+            unsafe {
+                dev.memcpy_htod_async(s.seeds_a_dev, seed_slice, shadow_stream)?;
+                dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+            }
 
             // prl_compact_basis_a(seeds, search_m, batch, u_a)
             {
@@ -1152,7 +1163,8 @@ impl Compact128JobState {
             // `collect_slot_hits` observes mock kernel hook writes without special-casing.
             // SAFETY: `hit_count_pinned` is a 64-byte aligned host buffer owned by `slot`.
             let dst = unsafe { std::slice::from_raw_parts_mut(s.hit_count_pinned.host_ptr, 4) };
-            return dev.memcpy_dtoh_async(dst, s.hit_count_buf, active_stream);
+            // SAFETY: `hit_count_pinned` is a 64-byte aligned persistent host buffer owned by `slot`.
+            return unsafe { dev.memcpy_dtoh_async(dst, s.hit_count_buf, active_stream) };
         }
         let search_m = params.search_m();
         let m_blk_count = (search_m / 128).max(1);
@@ -1226,18 +1238,22 @@ impl Compact128JobState {
         // SAFETY: `hit_count_pinned` has 64 bytes of page-locked host memory owned by `slot`
         // and is only read on the host after `active_stream`'s completion event fires.
         let dst = unsafe { std::slice::from_raw_parts_mut(s.hit_count_pinned.host_ptr, 4) };
-        dev.memcpy_dtoh_async(dst, s.hit_count_buf, active_stream)
+        // SAFETY: `hit_count_pinned` is a persistent slot-owned buffer read only after event sync.
+        unsafe { dev.memcpy_dtoh_async(dst, s.hit_count_buf, active_stream) }
     }
 
     fn free_all(self, dev: &dyn GpuDevice) {
         let [s0, s1] = self.slots;
         s0.free_all(dev);
         s1.free_all(dev);
-        let _ = dev.free_device(self.schedule_b_buf);
-        let _ = dev.free_device(self.pairs_b_buf);
-        let _ = dev.free_device(self.u_b_buf);
-        let _ = dev.free_device(self.bound_le_buf);
-        let _ = dev.free_device(self.b_seed_buf);
+        // SAFETY: Caller synchronized streams before consuming `self`; buffers freed once.
+        unsafe {
+            let _ = dev.free_device(self.schedule_b_buf);
+            let _ = dev.free_device(self.pairs_b_buf);
+            let _ = dev.free_device(self.u_b_buf);
+            let _ = dev.free_device(self.bound_le_buf);
+            let _ = dev.free_device(self.b_seed_buf);
+        }
     }
 }
 
@@ -1329,15 +1345,18 @@ impl Rdna2BasisSlotBufs {
     }
 
     fn free_all(self, dev: &dyn GpuDevice) {
-        let _ = dev.destroy_event(self.prep_done);
-        let _ = dev.free_device(self.hit_count_buf);
-        let _ = dev.free_device(self.hit_ring_buf);
-        let _ = dev.free_device(self.pairs_a_buf);
-        let _ = dev.free_device(self.basis_a_buf);
-        let _ = dev.free_pinned_mapped(self.nonces_pinned);
-        let _ = dev.free_pinned_mapped(self.seed_a_pinned);
-        let _ = dev.free_device(self.nonces_dev);
-        let _ = dev.free_device(self.seed_a_dev);
+        // SAFETY: Caller synchronized streams before consuming `self`; handles released once.
+        unsafe {
+            let _ = dev.destroy_event(self.prep_done);
+            let _ = dev.free_device(self.hit_count_buf);
+            let _ = dev.free_device(self.hit_ring_buf);
+            let _ = dev.free_device(self.pairs_a_buf);
+            let _ = dev.free_device(self.basis_a_buf);
+            let _ = dev.free_pinned_mapped(self.nonces_pinned);
+            let _ = dev.free_pinned_mapped(self.seed_a_pinned);
+            let _ = dev.free_device(self.nonces_dev);
+            let _ = dev.free_device(self.seed_a_dev);
+        }
     }
 }
 
@@ -1624,7 +1643,9 @@ impl Rdna2BasisJobState {
         }
 
         if !is_mock_dev(dev) {
-            dev.memcpy_htod_async(s.seed_a_dev, seed_slice, shadow_stream)?;
+            // SAFETY: `seed_slice` backs persistent slot-owned `s.seed_a_pinned` which remains
+            // valid and unmodified until `slot`'s `prep_done` / completion event finishes.
+            unsafe { dev.memcpy_htod_async(s.seed_a_dev, seed_slice, shadow_stream)? };
             match self.variant {
                 HipBasisVariant::Rdna2Legacy => {
                     launch_hip_seeds_pack_a(
@@ -1640,7 +1661,8 @@ impl Rdna2BasisJobState {
                     )?;
                 }
                 HipBasisVariant::Rdna2Strided => {
-                    dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+                    // SAFETY: `nonce_slice` backs persistent slot-owned `s.nonces_pinned`.
+                    unsafe { dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)? };
                     launch_hip_seeds_pack_a_rm(
                         dev,
                         self.jobprep_mod,
@@ -1655,7 +1677,8 @@ impl Rdna2BasisJobState {
                     )?;
                 }
                 HipBasisVariant::Rdna3WmmaBasis => {
-                    dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+                    // SAFETY: `nonce_slice` backs persistent slot-owned `s.nonces_pinned`.
+                    unsafe { dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)? };
                     launch_hip_seeds_pack_a_rdna3_rm(
                         dev,
                         self.jobprep_mod,
@@ -1670,7 +1693,8 @@ impl Rdna2BasisJobState {
                     )?;
                 }
                 HipBasisVariant::Rdna4WmmaBasis => {
-                    dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+                    // SAFETY: `nonce_slice` backs persistent slot-owned `s.nonces_pinned`.
+                    unsafe { dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)? };
                     launch_hip_seeds_pack_a_rdna4_rm(
                         dev,
                         self.jobprep_mod,
@@ -1807,15 +1831,19 @@ impl Rdna2BasisJobState {
 
     fn free_all(self, dev: &dyn GpuDevice) {
         let _ = dev.stream_synchronize(self.cancel_stream);
-        let _ = dev.destroy_stream(self.cancel_stream);
+        // SAFETY: `cancel_stream` was synchronized above; `self` is consumed so destroyed once.
+        let _ = unsafe { dev.destroy_stream(self.cancel_stream) };
         let [s0, s1] = self.slots;
         s0.free_all(dev);
         s1.free_all(dev);
-        let _ = dev.free_device(self.cancel_epoch_dev);
-        let _ = dev.free_device(self.pairs_b_buf);
-        let _ = dev.free_device(self.basis_b_buf);
-        let _ = dev.free_device(self.bound_le_buf);
-        let _ = dev.free_device(self.b_seed_buf);
+        // SAFETY: Caller synchronized streams before consuming `self`; buffers freed once.
+        unsafe {
+            let _ = dev.free_device(self.cancel_epoch_dev);
+            let _ = dev.free_device(self.pairs_b_buf);
+            let _ = dev.free_device(self.basis_b_buf);
+            let _ = dev.free_device(self.bound_le_buf);
+            let _ = dev.free_device(self.b_seed_buf);
+        }
     }
 }
 
@@ -1879,14 +1907,17 @@ impl HipWmmaPackedSlotBufs {
     }
 
     fn free_all(self, dev: &dyn GpuDevice) {
-        let _ = dev.destroy_event(self.prep_done);
-        let _ = dev.free_device(self.hit_count_buf);
-        let _ = dev.free_device(self.hit_ring_buf);
-        let _ = dev.free_device(self.a_packed_buf);
-        let _ = dev.free_pinned_mapped(self.nonces_pinned);
-        let _ = dev.free_pinned_mapped(self.seeds_a_pinned);
-        let _ = dev.free_device(self.nonces_dev);
-        let _ = dev.free_device(self.seeds_a_dev);
+        // SAFETY: Caller synchronized streams before consuming `self`; handles released once.
+        unsafe {
+            let _ = dev.destroy_event(self.prep_done);
+            let _ = dev.free_device(self.hit_count_buf);
+            let _ = dev.free_device(self.hit_ring_buf);
+            let _ = dev.free_device(self.a_packed_buf);
+            let _ = dev.free_pinned_mapped(self.nonces_pinned);
+            let _ = dev.free_pinned_mapped(self.seeds_a_pinned);
+            let _ = dev.free_device(self.nonces_dev);
+            let _ = dev.free_device(self.seeds_a_dev);
+        }
     }
 }
 
@@ -2082,8 +2113,12 @@ impl HipWmmaPackedJobState {
 
         if !is_mock_dev(dev) {
             let p = gpu_job.params;
-            dev.memcpy_htod_async(s.seeds_a_dev, seed_slice, shadow_stream)?;
-            dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+            // SAFETY: `seed_slice` and `nonce_slice` back persistent slot-owned `PinnedBuf`s
+            // (`seeds_a_pinned`, `nonces_pinned`) that stay live until `prep_done` / slot reuse.
+            unsafe {
+                dev.memcpy_htod_async(s.seeds_a_dev, seed_slice, shadow_stream)?;
+                dev.memcpy_htod_async(s.nonces_dev, nonce_slice, shadow_stream)?;
+            }
             match self.wmma_arch {
                 HipWmmaArch::Rdna3 => launch_hip_gen_pack_a_rdna3_k16(
                     dev,
@@ -2164,15 +2199,19 @@ impl HipWmmaPackedJobState {
 
     fn free_all(self, dev: &dyn GpuDevice) {
         let _ = dev.stream_synchronize(self.cancel_stream);
-        let _ = dev.destroy_stream(self.cancel_stream);
+        // SAFETY: `cancel_stream` was synchronized above; `self` is consumed so destroyed once.
+        let _ = unsafe { dev.destroy_stream(self.cancel_stream) };
         let [s0, s1] = self.slots;
         s0.free_all(dev);
         s1.free_all(dev);
-        let _ = dev.free_device(self.cancel_epoch_dev);
-        let _ = dev.free_device(self.b_packed_buf);
-        let _ = dev.free_device(self.bound_le_buf);
-        let _ = dev.free_device(self.pairs_b_buf);
-        let _ = dev.free_device(self.b_seed_buf);
+        // SAFETY: Caller synchronized streams before consuming `self`; buffers freed once.
+        unsafe {
+            let _ = dev.free_device(self.cancel_epoch_dev);
+            let _ = dev.free_device(self.b_packed_buf);
+            let _ = dev.free_device(self.bound_le_buf);
+            let _ = dev.free_device(self.pairs_b_buf);
+            let _ = dev.free_device(self.b_seed_buf);
+        }
     }
 }
 
@@ -2212,13 +2251,16 @@ impl DenseSlotBufs {
     }
 
     fn free_all(self, dev: &dyn GpuDevice) {
-        let _ = dev.destroy_event(self.prep_done);
-        let _ = dev.free_device(self.hit_count_buf);
-        let _ = dev.free_device(self.hit_ring_buf);
-        let _ = dev.free_device(self.noise_a_buf);
-        let _ = dev.free_device(self.perm_a_buf);
-        let _ = dev.free_pinned_mapped(self.seed_a_pinned);
-        let _ = dev.free_device(self.seed_a_dev);
+        // SAFETY: Caller synchronized streams before consuming `self`; handles released once.
+        unsafe {
+            let _ = dev.destroy_event(self.prep_done);
+            let _ = dev.free_device(self.hit_count_buf);
+            let _ = dev.free_device(self.hit_ring_buf);
+            let _ = dev.free_device(self.noise_a_buf);
+            let _ = dev.free_device(self.perm_a_buf);
+            let _ = dev.free_pinned_mapped(self.seed_a_pinned);
+            let _ = dev.free_device(self.seed_a_dev);
+        }
     }
 }
 
@@ -2320,7 +2362,9 @@ impl DensePingPongJobState {
 
         if let (Some(gen_perm_fn), Some(expand_fn)) = (self.gen_perm_fn, self.expand_fn) {
             let p = gpu_job.params;
-            dev.memcpy_htod_async(s.seed_a_dev, seed_slice, shadow_stream)?;
+            // SAFETY: `seed_slice` backs persistent slot-owned `s.seed_a_pinned` which remains
+            // valid and unmodified until `slot`'s `prep_done` / completion event finishes.
+            unsafe { dev.memcpy_htod_async(s.seed_a_dev, seed_slice, shadow_stream)? };
 
             let mut p_key = s.seed_a_dev.ptr;
             let mut is_b: u32 = 0;
@@ -2462,7 +2506,8 @@ impl DensePingPongJobState {
         let [s0, s1] = self.slots;
         s0.free_all(dev);
         s1.free_all(dev);
-        let _ = dev.free_device(self.bound_le_buf);
+        // SAFETY: Caller synchronized streams before consuming `self`; `bound_le_buf` freed once.
+        let _ = unsafe { dev.free_device(self.bound_le_buf) };
     }
 }
 
@@ -2654,8 +2699,8 @@ impl GpuExecutionPipeline {
         self.meter.set_paused(paused);
     }
 
-    pub fn last_progress_epoch_ms(&self) -> u64 {
-        self.meter.last_progress_epoch_ms()
+    pub fn last_progress_mono_ms(&self) -> u64 {
+        self.meter.last_progress_mono_ms()
     }
 
     /// Cancels and drains any depth-2 pre-launched GPU step before entering pause (thermal,
@@ -4168,7 +4213,8 @@ impl GpuExecutionPipeline {
             unsafe { std::ptr::read_volatile(p) }.to_le_bytes()
         } else {
             let mut buf = [0u8; 4];
-            dev.memcpy_dtoh_async(&mut buf, hit_count_buf, shadow_stream)?;
+            // SAFETY: `buf` stays live on this stack frame until `stream_synchronize` below.
+            unsafe { dev.memcpy_dtoh_async(&mut buf, hit_count_buf, shadow_stream)? };
             dev.stream_synchronize(shadow_stream)?;
             buf
         };
@@ -4179,7 +4225,8 @@ impl GpuExecutionPipeline {
 
         let rec_size = std::mem::size_of::<HitRecord>();
         let bytes_needed = count * rec_size;
-        dev.memcpy_dtoh_async(&mut staging[..bytes_needed], hit_ring_buf, shadow_stream)?;
+        // SAFETY: `staging` is exclusively borrowed and synchronized immediately below.
+        unsafe { dev.memcpy_dtoh_async(&mut staging[..bytes_needed], hit_ring_buf, shadow_stream)? };
         dev.stream_synchronize(shadow_stream)?;
 
         let mut hits = Vec::with_capacity(count);
@@ -5813,8 +5860,11 @@ mod tests {
         );
 
         pipe.teardown(dev.as_ref(), active_stream, shadow_stream);
-        dev.destroy_stream(shadow_stream).unwrap();
-        dev.destroy_stream(active_stream).unwrap();
+        // SAFETY: Streams are idle at test end; destroyed once.
+        unsafe {
+            dev.destroy_stream(shadow_stream).unwrap();
+            dev.destroy_stream(active_stream).unwrap();
+        }
     }
 
     #[test]
@@ -5876,8 +5926,12 @@ mod tests {
         let ref_buf = dev.alloc_device(n_bytes, 256).unwrap();
         let fused_buf = dev.alloc_device(n_bytes, 256).unwrap();
 
-        dev.memcpy_htod_async(b_seed_buf, &dense_job.b_noise_seed, stream)
-            .unwrap();
+        // SAFETY: `dense_job.b_noise_seed` stays live until `stream_synchronize(stream)` finishes.
+        unsafe {
+            dev.memcpy_htod_async(b_seed_buf, &dense_job.b_noise_seed, stream)
+                .unwrap();
+        }
+        dev.stream_synchronize(stream).unwrap();
         launch_hip_gen_pairs(
             dev.as_ref(),
             lane.jobprep_module(),
@@ -5954,12 +6008,16 @@ mod tests {
             "prl_hip_gen_pack_b_rdna4_k64 must match expand_noise + pack_b_rdna4_k64 bit-for-bit"
         );
 
-        let _ = dev.free_device(fused_buf);
-        let _ = dev.free_device(ref_buf);
-        let _ = dev.free_device(pairs_b_buf);
-        let _ = dev.free_device(b_seed_buf);
+        // SAFETY: Stream was synchronized before reading test outputs; buffers freed once.
+        unsafe {
+            let _ = dev.free_device(fused_buf);
+            let _ = dev.free_device(ref_buf);
+            let _ = dev.free_device(pairs_b_buf);
+            let _ = dev.free_device(b_seed_buf);
+        }
         dense_job.free_all(dev.as_ref());
-        dev.destroy_stream(stream).unwrap();
+        // SAFETY: Stream is idle after freeing all allocations; destroyed once.
+        unsafe { dev.destroy_stream(stream).unwrap() };
     }
 
     #[test]
@@ -6185,8 +6243,11 @@ mod tests {
         );
         nv_pipe.teardown(nv_dev.as_ref(), nv_act, nv_shd);
         assert_eq!(nv_dev.free_and_total_vram().unwrap().0, nv_free_0);
-        nv_dev.destroy_stream(nv_shd).unwrap();
-        nv_dev.destroy_stream(nv_act).unwrap();
+        // SAFETY: Streams are idle at test end; destroyed once.
+        unsafe {
+            nv_dev.destroy_stream(nv_shd).unwrap();
+            nv_dev.destroy_stream(nv_act).unwrap();
+        }
 
         // --- 2. AMD RDNA2 (gfx1031) Rdna2Basis in-place rebind (strided 8x16 + contiguous + geom change) ---
         let mut elf = vec![0u8; 80];
@@ -6351,8 +6412,11 @@ mod tests {
 
         amd_pipe.teardown(amd_dev.as_ref(), amd_act, amd_shd);
         assert_eq!(amd_dev.free_and_total_vram().unwrap().0, amd_free_0);
-        amd_dev.destroy_stream(amd_shd).unwrap();
-        amd_dev.destroy_stream(amd_act).unwrap();
+        // SAFETY: Streams are idle at test end; destroyed once.
+        unsafe {
+            amd_dev.destroy_stream(amd_shd).unwrap();
+            amd_dev.destroy_stream(amd_act).unwrap();
+        }
     }
 
     #[test]
@@ -6476,8 +6540,11 @@ mod tests {
         assert_eq!(pipe.tuner_settled_steps, 1);
 
         pipe.teardown(dev.as_ref(), active_stream, shadow_stream);
-        dev.destroy_stream(shadow_stream).unwrap();
-        dev.destroy_stream(active_stream).unwrap();
+        // SAFETY: Streams are idle at test end; destroyed once.
+        unsafe {
+            dev.destroy_stream(shadow_stream).unwrap();
+            dev.destroy_stream(active_stream).unwrap();
+        }
     }
 
     #[test]
@@ -6643,8 +6710,11 @@ mod tests {
         );
 
         pipe.teardown(dev.as_ref(), active_stream, shadow_stream);
-        dev.destroy_stream(shadow_stream).unwrap();
-        dev.destroy_stream(active_stream).unwrap();
+        // SAFETY: Streams are idle at test end; destroyed once.
+        unsafe {
+            dev.destroy_stream(shadow_stream).unwrap();
+            dev.destroy_stream(active_stream).unwrap();
+        }
     }
 
     #[test]
@@ -6679,6 +6749,7 @@ mod tests {
             .unwrap();
         let pinned = dev.alloc_pinned_mapped(64).unwrap();
         assert_eq!((pinned.host_ptr as usize) % 64, 0);
-        dev.free_pinned_mapped(pinned).unwrap();
+        // SAFETY: `pinned` has no live host slice or GPU work; freed once at test end.
+        unsafe { dev.free_pinned_mapped(pinned).unwrap() };
     }
 }

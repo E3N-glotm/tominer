@@ -495,7 +495,8 @@ pub fn run_tune_worker_subprocess() -> i32 {
     let shadow_stream = match dev.create_stream(StreamPriority::Low) {
         Ok(s) => s,
         Err(err) => {
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: `active_stream` was just created with no work in flight; destroyed once.
+            let _ = unsafe { dev.destroy_stream(active_stream) };
             eprintln!("error: create_stream(Low) on {pci} failed: {err}");
             return EXIT_GPU_FAULT;
         }
@@ -505,8 +506,11 @@ pub fn run_tune_worker_subprocess() -> i32 {
     let lane = match dev.load_lane(&target.bundle, clock, None) {
         Ok(l) => l,
         Err(err) => {
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
+            unsafe {
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+            }
             eprintln!("error: load_lane({pci}) failed: {err}");
             return EXIT_GPU_FAULT;
         }
@@ -543,8 +547,11 @@ pub fn run_tune_worker_subprocess() -> i32 {
     ) {
         Ok(j) => j,
         Err(err) => {
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
+            unsafe {
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+            }
             eprintln!("error: prepare_gpu_job({pci}) failed: {err}");
             return EXIT_GPU_FAULT;
         }
@@ -567,8 +574,11 @@ pub fn run_tune_worker_subprocess() -> i32 {
         Err(err) => {
             let _ = dev.reset_l2_persistence(active_stream);
             gpu_job.free_all(dev.as_ref());
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
+            unsafe {
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+            }
             eprintln!("error: SliceExecutor init({pci}) failed: {err}");
             return EXIT_GPU_FAULT;
         }
@@ -580,8 +590,11 @@ pub fn run_tune_worker_subprocess() -> i32 {
             let _ = dev.reset_l2_persistence(active_stream);
             slice_exec.free_all(dev.as_ref());
             gpu_job.free_all(dev.as_ref());
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
+            unsafe {
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+            }
             eprintln!("error: alloc_pinned_mapped({pci}) failed: {err}");
             return EXIT_GPU_FAULT;
         }
@@ -625,9 +638,12 @@ pub fn run_tune_worker_subprocess() -> i32 {
                 let _ = dev.reset_l2_persistence(active_stream);
                 slice_exec.free_all(dev.as_ref());
                 gpu_job.free_all(dev.as_ref());
-                let _ = dev.free_pinned_mapped(cancel_pinned);
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
+                // SAFETY: Streams are idle/synchronized on early exit; handles released once.
+                unsafe {
+                    let _ = dev.free_pinned_mapped(cancel_pinned);
+                    let _ = dev.destroy_stream(shadow_stream);
+                    let _ = dev.destroy_stream(active_stream);
+                }
                 eprintln!("error: settle prepare_nonce failed on {pci}: {err}");
                 return EXIT_GPU_FAULT;
             }
@@ -650,9 +666,12 @@ pub fn run_tune_worker_subprocess() -> i32 {
             let _ = dev.reset_l2_persistence(active_stream);
             slice_exec.free_all(dev.as_ref());
             gpu_job.free_all(dev.as_ref());
-            let _ = dev.free_pinned_mapped(cancel_pinned);
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Streams are idle/synchronized on early exit; handles released once.
+            unsafe {
+                let _ = dev.free_pinned_mapped(cancel_pinned);
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+            }
             eprintln!("error: settle GPU slice failed on {pci}: {err}");
             return EXIT_GPU_FAULT;
         }
@@ -764,9 +783,12 @@ pub fn run_tune_worker_subprocess() -> i32 {
         let _ = dev.reset_l2_persistence(active_stream);
         slice_exec.free_all(dev.as_ref());
         gpu_job.free_all(dev.as_ref());
-        let _ = dev.free_pinned_mapped(cancel_pinned);
-        let _ = dev.destroy_stream(shadow_stream);
-        let _ = dev.destroy_stream(active_stream);
+        // SAFETY: Streams are idle/synchronized after trial error; handles released once.
+        unsafe {
+            let _ = dev.free_pinned_mapped(cancel_pinned);
+            let _ = dev.destroy_stream(shadow_stream);
+            let _ = dev.destroy_stream(active_stream);
+        }
         eprintln!("error: {err} on {pci}");
         return EXIT_GPU_FAULT;
     }
@@ -824,9 +846,12 @@ pub fn run_tune_worker_subprocess() -> i32 {
     let _ = dev.reset_l2_persistence(active_stream);
     slice_exec.free_all(dev.as_ref());
     gpu_job.free_all(dev.as_ref());
-    let _ = dev.free_pinned_mapped(cancel_pinned);
-    let _ = dev.destroy_stream(shadow_stream);
-    let _ = dev.destroy_stream(active_stream);
+    // SAFETY: Trial streams are idle/synchronized; handles released once on exit.
+    unsafe {
+        let _ = dev.free_pinned_mapped(cancel_pinned);
+        let _ = dev.destroy_stream(shadow_stream);
+        let _ = dev.destroy_stream(active_stream);
+    }
 
     let meter_snap = meter.snapshot();
     let elapsed_secs = measure_elapsed.as_secs_f64();

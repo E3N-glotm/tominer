@@ -50,8 +50,9 @@ mod imp {
     impl NvApiBackend {
         pub fn try_open() -> Result<Option<Self>, NvApiError> {
             let lib = unsafe {
-                // SAFETY: Dynamically loading standard NVIDIA Windows NVAPI library.
-                Library::new("nvapi64.dll")
+                // SAFETY: Dynamically loading standard NVIDIA Windows NVAPI library from `System32`
+                // (`LOAD_LIBRARY_SEARCH_SYSTEM32`) to prevent DLL search-order hijacking.
+                crate::load_system_library("nvapi64.dll")
             }
             .map_err(|e| NvApiError::Unavailable(e.to_string()))?;
 

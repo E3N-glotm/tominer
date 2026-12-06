@@ -1054,6 +1054,354 @@ impl PlainProof {
     }
 }
 
+fn proof_err(reason: impl Into<String>) -> ProtocolError {
+    ProtocolError::InvalidProofStructure {
+        reason: reason.into(),
+    }
+}
+
+fn merkle_proof_bincode_size(proof: &MerkleProof) -> Result<usize, ProtocolError> {
+    const CHUNK_WIRE_BYTES: usize = 8 + serde_chunk_vec::MERKLE_CHUNK_LEN;
+    let leaf_data_bytes = proof
+        .leaf_data
+        .len()
+        .checked_mul(CHUNK_WIRE_BYTES)
+        .ok_or_else(|| proof_err("MerkleProof.leaf_data size overflow"))?;
+    let leaf_idx_bytes = proof
+        .leaf_indices
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| proof_err("MerkleProof.leaf_indices size overflow"))?;
+    let siblings_bytes = proof
+        .siblings
+        .len()
+        .checked_mul(32)
+        .ok_or_else(|| proof_err("MerkleProof.siblings size overflow"))?;
+    8usize
+        .checked_add(leaf_data_bytes)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(leaf_idx_bytes))
+        .and_then(|n| n.checked_add(8)) // total_leaves
+        .and_then(|n| n.checked_add(32)) // root (fixed [u8; 32], no len prefix)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(siblings_bytes))
+        .ok_or_else(|| proof_err("MerkleProof serialized size overflow"))
+}
+
+fn matrix_proof_bincode_size(mat: &MatrixMerkleProof) -> Result<usize, ProtocolError> {
+    let mp = merkle_proof_bincode_size(&mat.proof)?;
+    let rows = mat
+        .row_indices
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| proof_err("MatrixMerkleProof.row_indices size overflow"))?;
+    mp.checked_add(8)
+        .and_then(|n| n.checked_add(rows))
+        .ok_or_else(|| proof_err("MatrixMerkleProof serialized size overflow"))
+}
+
+fn moe_proof_bincode_size(moe: &MoEProofParams) -> Result<usize, ProtocolError> {
+    let offsets = moe
+        .routing_end_offsets
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| proof_err("MoEProofParams.routing_end_offsets size overflow"))?;
+    let rows = moe
+        .inner_a_rows
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| proof_err("MoEProofParams.inner_a_rows size overflow"))?;
+    let rp = merkle_proof_bincode_size(&moe.routing_proof)?;
+    (8usize + 8 + 2 + 8)
+        .checked_add(offsets)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(rows))
+        .and_then(|n| n.checked_add(rp))
+        .ok_or_else(|| proof_err("MoEProofParams serialized size overflow"))
+}
+
+fn push_usize_le(out: &mut Vec<u8>, v: usize) -> Result<(), ProtocolError> {
+    let v64 = u64::try_from(v).map_err(|_| proof_err("usize exceeds u64 wire range"))?;
+    out.extend_from_slice(&v64.to_le_bytes());
+    Ok(())
+}
+
+fn write_merkle_proof_bincode(out: &mut Vec<u8>, proof: &MerkleProof) -> Result<(), ProtocolError> {
+    push_usize_le(out, proof.leaf_data.len())?;
+    let chunk_len = serde_chunk_vec::MERKLE_CHUNK_LEN as u64;
+    for chunk in &proof.leaf_data {
+        out.extend_from_slice(&chunk_len.to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    push_usize_le(out, proof.leaf_indices.len())?;
+    for &idx in &proof.leaf_indices {
+        push_usize_le(out, idx)?;
+    }
+    push_usize_le(out, proof.total_leaves)?;
+    out.extend_from_slice(&proof.root);
+    push_usize_le(out, proof.siblings.len())?;
+    for sib in &proof.siblings {
+        out.extend_from_slice(sib);
+    }
+    Ok(())
+}
+
+fn write_matrix_proof_bincode(
+    out: &mut Vec<u8>,
+    mat: &MatrixMerkleProof,
+) -> Result<(), ProtocolError> {
+    write_merkle_proof_bincode(out, &mat.proof)?;
+    push_usize_le(out, mat.row_indices.len())?;
+    for &row in &mat.row_indices {
+        push_usize_le(out, row)?;
+    }
+    Ok(())
+}
+
+/// Encodes a [`PlainProof`] using the exact `bincode` 1.3 little-endian fixed-int wire layout
+/// expected by Pearl Stratum v2 (`8`-byte LE `u64` length prefixes, `8`-byte LE `1024` prefix
+/// before each Merkle leaf chunk, raw fixed-size `[u8; 32]` hashes without length prefixes, and
+/// `0x00`/`0x01` `Option` tag for `moe`).
+pub fn encode_plain_proof_bincode(proof: &PlainProof) -> Result<Vec<u8>, ProtocolError> {
+    let a_size = matrix_proof_bincode_size(&proof.a)?;
+    let bt_size = matrix_proof_bincode_size(&proof.bt)?;
+    let moe_size = match &proof.moe {
+        None => 1usize,
+        Some(moe) => 1usize
+            .checked_add(moe_proof_bincode_size(moe)?)
+            .ok_or_else(|| proof_err("PlainProof serialized size overflow"))?,
+    };
+    let total_size = 32usize
+        .checked_add(a_size)
+        .and_then(|n| n.checked_add(bt_size))
+        .and_then(|n| n.checked_add(moe_size))
+        .ok_or_else(|| proof_err("PlainProof serialized size overflow"))?;
+
+    let mut out = Vec::with_capacity(total_size);
+    push_usize_le(&mut out, proof.m)?;
+    push_usize_le(&mut out, proof.n)?;
+    push_usize_le(&mut out, proof.k)?;
+    push_usize_le(&mut out, proof.noise_rank)?;
+    write_matrix_proof_bincode(&mut out, &proof.a)?;
+    write_matrix_proof_bincode(&mut out, &proof.bt)?;
+    match &proof.moe {
+        None => out.push(0x00),
+        Some(moe) => {
+            out.push(0x01);
+            push_usize_le(&mut out, moe.e)?;
+            push_usize_le(&mut out, moe.top_k)?;
+            out.extend_from_slice(&moe.expert_idx.to_le_bytes());
+            push_usize_le(&mut out, moe.routing_end_offsets.len())?;
+            for &off in &moe.routing_end_offsets {
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+            push_usize_le(&mut out, moe.inner_a_rows.len())?;
+            for &row in &moe.inner_a_rows {
+                push_usize_le(&mut out, row)?;
+            }
+            write_merkle_proof_bincode(&mut out, &moe.routing_proof)?;
+        }
+    }
+    debug_assert_eq!(out.len(), total_size);
+    Ok(out)
+}
+
+struct BincodeCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BincodeCursor<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn read_slice(&mut self, len: usize, label: &str) -> Result<&'a [u8], ProtocolError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| proof_err(format!("unexpected EOF reading {label}")))?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| proof_err(format!("unexpected EOF reading {label}")))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_array<const N: usize>(&mut self, label: &str) -> Result<[u8; N], ProtocolError> {
+        let slice = self.read_slice(N, label)?;
+        let mut arr = [0u8; N];
+        arr.copy_from_slice(slice);
+        Ok(arr)
+    }
+
+    fn read_u8(&mut self, label: &str) -> Result<u8, ProtocolError> {
+        Ok(self.read_array::<1>(label)?[0])
+    }
+
+    fn read_u16_le(&mut self, label: &str) -> Result<u16, ProtocolError> {
+        Ok(u16::from_le_bytes(self.read_array::<2>(label)?))
+    }
+
+    fn read_u32_le(&mut self, label: &str) -> Result<u32, ProtocolError> {
+        Ok(u32::from_le_bytes(self.read_array::<4>(label)?))
+    }
+
+    fn read_u64_le(&mut self, label: &str) -> Result<u64, ProtocolError> {
+        Ok(u64::from_le_bytes(self.read_array::<8>(label)?))
+    }
+
+    fn read_usize_le(&mut self, label: &str) -> Result<usize, ProtocolError> {
+        let raw = self.read_u64_le(label)?;
+        usize::try_from(raw)
+            .map_err(|_| proof_err(format!("{label} value {raw} exceeds platform usize")))
+    }
+
+    /// Reads an 8-byte LE sequence length and verifies that `len * elem_min_bytes` fits inside
+    /// the remaining unread input before any caller allocates via `Vec::with_capacity`.
+    fn read_seq_len(&mut self, elem_min_bytes: usize, label: &str) -> Result<usize, ProtocolError> {
+        let len = self.read_usize_le(label)?;
+        let min_needed = len
+            .checked_mul(elem_min_bytes)
+            .ok_or_else(|| proof_err(format!("{label} length {len} overflows wire bounds")))?;
+        if min_needed > self.remaining() {
+            return Err(proof_err(format!(
+                "{label} declares {len} elements (min {min_needed} B) exceeding {} remaining bytes",
+                self.remaining()
+            )));
+        }
+        Ok(len)
+    }
+
+    fn read_merkle_proof(&mut self, label: &str) -> Result<MerkleProof, ProtocolError> {
+        const CHUNK_WIRE_BYTES: usize = 8 + serde_chunk_vec::MERKLE_CHUNK_LEN;
+        let leaf_count = self.read_seq_len(CHUNK_WIRE_BYTES, label)?;
+        let mut leaf_data = Vec::with_capacity(leaf_count);
+        for _ in 0..leaf_count {
+            let chunk_len = self.read_u64_le("leaf_data chunk length")?;
+            if chunk_len != serde_chunk_vec::MERKLE_CHUNK_LEN as u64 {
+                return Err(proof_err(format!(
+                    "leaf data must be {} bytes (got {chunk_len})",
+                    serde_chunk_vec::MERKLE_CHUNK_LEN
+                )));
+            }
+            leaf_data.push(self.read_array::<{ serde_chunk_vec::MERKLE_CHUNK_LEN }>("leaf_data")?);
+        }
+
+        let idx_count = self.read_seq_len(8, "leaf_indices")?;
+        let mut leaf_indices = Vec::with_capacity(idx_count);
+        for _ in 0..idx_count {
+            leaf_indices.push(self.read_usize_le("leaf_index")?);
+        }
+
+        let total_leaves = self.read_usize_le("total_leaves")?;
+        let root = self.read_array::<32>("root")?;
+
+        let sib_count = self.read_seq_len(32, "siblings")?;
+        let mut siblings = Vec::with_capacity(sib_count);
+        for _ in 0..sib_count {
+            siblings.push(self.read_array::<32>("sibling")?);
+        }
+
+        Ok(MerkleProof {
+            leaf_data,
+            leaf_indices,
+            total_leaves,
+            root,
+            siblings,
+        })
+    }
+
+    fn read_matrix_proof(&mut self, label: &str) -> Result<MatrixMerkleProof, ProtocolError> {
+        let proof = self.read_merkle_proof(label)?;
+        let row_count = self.read_seq_len(8, "row_indices")?;
+        let mut row_indices = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
+            row_indices.push(self.read_usize_le("row_index")?);
+        }
+        Ok(MatrixMerkleProof { proof, row_indices })
+    }
+}
+
+/// Strictly bounds-checked decoder for `bincode` 1.3 little-endian fixed-int encoded
+/// [`PlainProof`] payloads.
+///
+/// Enforces `bytes.len() <= max_bytes`, validates every sequence element count against remaining
+/// input bytes before any `Vec::with_capacity` allocation, checks exact 1024-byte leaf chunk
+/// lengths, validates the `Option<MoEProofParams>` discriminant (`0x00`/`0x01`), and rejects any
+/// trailing bytes.
+pub fn decode_plain_proof_bincode(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<PlainProof, ProtocolError> {
+    if bytes.len() > max_bytes {
+        return Err(proof_err(format!(
+            "PlainProof payload {} exceeds {} B limit",
+            bytes.len(),
+            max_bytes
+        )));
+    }
+    let mut cur = BincodeCursor::new(bytes);
+    let m = cur.read_usize_le("PlainProof.m")?;
+    let n = cur.read_usize_le("PlainProof.n")?;
+    let k = cur.read_usize_le("PlainProof.k")?;
+    let noise_rank = cur.read_usize_le("PlainProof.noise_rank")?;
+    let a = cur.read_matrix_proof("PlainProof.a")?;
+    let bt = cur.read_matrix_proof("PlainProof.bt")?;
+    let moe = match cur.read_u8("PlainProof.moe tag")? {
+        0x00 => None,
+        0x01 => {
+            let e = cur.read_usize_le("MoEProofParams.e")?;
+            let top_k = cur.read_usize_le("MoEProofParams.top_k")?;
+            let expert_idx = cur.read_u16_le("MoEProofParams.expert_idx")?;
+            let off_count = cur.read_seq_len(4, "MoEProofParams.routing_end_offsets")?;
+            let mut routing_end_offsets = Vec::with_capacity(off_count);
+            for _ in 0..off_count {
+                routing_end_offsets.push(cur.read_u32_le("routing_end_offset")?);
+            }
+            let row_count = cur.read_seq_len(8, "MoEProofParams.inner_a_rows")?;
+            let mut inner_a_rows = Vec::with_capacity(row_count);
+            for _ in 0..row_count {
+                inner_a_rows.push(cur.read_usize_le("inner_a_row")?);
+            }
+            let routing_proof = cur.read_merkle_proof("MoEProofParams.routing_proof")?;
+            Some(MoEProofParams {
+                e,
+                top_k,
+                expert_idx,
+                routing_end_offsets,
+                inner_a_rows,
+                routing_proof,
+            })
+        }
+        tag => {
+            return Err(proof_err(format!(
+                "invalid PlainProof.moe Option discriminant 0x{tag:02x} (expected 0x00 or 0x01)"
+            )));
+        }
+    };
+    if cur.remaining() != 0 {
+        return Err(proof_err(format!(
+            "unexpected {} trailing bytes in PlainProof payload",
+            cur.remaining()
+        )));
+    }
+    Ok(PlainProof {
+        m,
+        n,
+        k,
+        noise_rank,
+        a,
+        bt,
+        moe,
+    })
+}
+
 fn default_cert_version() -> u32 {
     3
 }
@@ -1419,12 +1767,89 @@ mod tests {
         assert_eq!(SeedDerivation::from_cert_version(3), SeedDerivation::Salted);
         assert_eq!(SeedDerivation::from_cert_version(2), SeedDerivation::Legacy);
 
-        // Verify bincode 1.3 emits an 8-byte LE `1024u64` prefix before each chunk
-        // and trailing `0x00` Option::None tag for `moe`.
-        let raw = bincode::serialize(&valid).unwrap();
+        // Verify exact bincode 1.3 little-endian fixed-int wire layout:
+        // 4 x u64 header, 8-byte LE `1024u64` prefix before each chunk, raw 32-byte root/siblings
+        // with no inner length prefix, and trailing `0x00` Option::None tag for `moe`.
+        let raw = encode_plain_proof_bincode(&valid).unwrap();
+        let mut expected_golden = Vec::new();
+        for hdr in [129u64, 256, 2048, 128] {
+            expected_golden.extend_from_slice(&hdr.to_le_bytes());
+        }
+        for _ in 0..2 {
+            expected_golden.extend_from_slice(&2u64.to_le_bytes()); // leaf_data.len()
+            for _ in 0..2 {
+                expected_golden.extend_from_slice(&1024u64.to_le_bytes()); // chunk len prefix
+                expected_golden.extend_from_slice(&[0x11u8; 1024]);
+            }
+            expected_golden.extend_from_slice(&2u64.to_le_bytes()); // leaf_indices.len()
+            expected_golden.extend_from_slice(&0u64.to_le_bytes());
+            expected_golden.extend_from_slice(&1u64.to_le_bytes());
+            expected_golden.extend_from_slice(&4u64.to_le_bytes()); // total_leaves
+            expected_golden.extend_from_slice(&[0x22u8; 32]); // root (no len prefix)
+            expected_golden.extend_from_slice(&1u64.to_le_bytes()); // siblings.len()
+            expected_golden.extend_from_slice(&[0x33u8; 32]); // sibling (no inner len prefix)
+            expected_golden.extend_from_slice(&2u64.to_le_bytes()); // row_indices.len()
+            expected_golden.extend_from_slice(&0u64.to_le_bytes());
+            expected_golden.extend_from_slice(&1u64.to_le_bytes());
+        }
+        expected_golden.push(0x00); // moe = None
+        assert_eq!(raw.len(), 4433);
+        assert_eq!(raw, expected_golden);
         assert_eq!(*raw.last().unwrap(), 0x00);
-        let decoded: PlainProof = bincode::deserialize(&raw).unwrap();
+
+        let decoded = decode_plain_proof_bincode(&raw, raw.len()).unwrap();
         assert_eq!(decoded, valid);
+
+        // Enforce max_bytes cap and reject trailing bytes.
+        assert!(decode_plain_proof_bincode(&raw, raw.len() - 1).is_err());
+        let mut with_trailing = raw.clone();
+        with_trailing.push(0x00);
+        assert!(decode_plain_proof_bincode(&with_trailing, with_trailing.len()).is_err());
+
+        // Reject invalid Option discriminant for `moe`.
+        let mut bad_tag = raw.clone();
+        *bad_tag.last_mut().unwrap() = 0x02;
+        assert!(decode_plain_proof_bincode(&bad_tag, bad_tag.len()).is_err());
+
+        // Reject wrong inner leaf chunk length prefix (1023 instead of 1024).
+        let mut bad_chunk = raw.clone();
+        bad_chunk[40..48].copy_from_slice(&1023u64.to_le_bytes());
+        assert!(decode_plain_proof_bincode(&bad_chunk, bad_chunk.len()).is_err());
+
+        // Reject crafted huge Vec length prefix without OOM allocation.
+        let mut huge_vec = Vec::new();
+        for v in [128u64, 128, 2048, 128, u64::MAX] {
+            huge_vec.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(decode_plain_proof_bincode(&huge_vec, 8 * 1024 * 1024).is_err());
+
+        // Reject truncated payload.
+        assert!(decode_plain_proof_bincode(&raw[..raw.len() - 1], raw.len()).is_err());
+
+        // Roundtrip `moe: Some(...)` with exact bincode 1.3 tag/field layout.
+        let mut with_moe = valid.clone();
+        with_moe.moe = Some(MoEProofParams {
+            e: 8,
+            top_k: 2,
+            expert_idx: 0x0102,
+            routing_end_offsets: vec![10, 20],
+            inner_a_rows: vec![3, 7],
+            routing_proof: MerkleProof {
+                leaf_data: vec![[0x44u8; 1024]],
+                leaf_indices: vec![0],
+                total_leaves: 1,
+                root: [0x55u8; 32],
+                siblings: vec![],
+            },
+        });
+        let moe_raw = encode_plain_proof_bincode(&with_moe).unwrap();
+        assert_eq!(moe_raw[raw.len() - 1], 0x01);
+        assert_eq!(
+            &moe_raw[raw.len() + 16..raw.len() + 18],
+            &0x0102u16.to_le_bytes()
+        );
+        let moe_decoded = decode_plain_proof_bincode(&moe_raw, moe_raw.len()).unwrap();
+        assert_eq!(moe_decoded, with_moe);
 
         let mut bad_unsorted = valid.clone();
         bad_unsorted.a.row_indices = vec![2, 1];

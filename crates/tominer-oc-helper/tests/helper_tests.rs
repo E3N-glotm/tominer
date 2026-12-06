@@ -658,3 +658,93 @@ fn unix_socket_bind_rejects_symlink_and_writable_parents_and_preexisting_symlink
     drop(srv);
     assert!(!ok_sock.exists(), "Drop must clean up bound socket");
 }
+
+#[test]
+fn slow_trickle_frame_cannot_defeat_dead_man_lease_rollback() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use tominer_hwmon::{
+        read_helper_frame, write_helper_frame, OcHelperRequest, OcHelperResponse,
+        HELPER_IPC_PROTOCOL_VERSION,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("oc-helper-slow.sock");
+    let pci = PciBusId::parse("0000:01:00.0").unwrap();
+    let pin0 = DevicePin {
+        pci_bus_id: pci.clone(),
+        uuid: Some("GPU-SLOW-TEST".to_string()),
+    };
+    let backend = Arc::new(MockOcBackend::with_devices([pin0.clone()]));
+
+    let config = OcHelperConfig {
+        socket_path: sock_path.clone(),
+        allow_uids: vec![current_euid()],
+        // Short lease so test runs fast while trickle interval (50 ms) is well under poll slice (200 ms).
+        lease_duration: Duration::from_millis(350),
+        ..Default::default()
+    };
+    let server = OcHelperServer::bind(config, backend.clone()).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        server.run_until(&shutdown_srv);
+    });
+
+    let mut raw_stream = UnixStream::connect(&sock_path).unwrap();
+    write_helper_frame(
+        &mut raw_stream,
+        &OcHelperRequest::Handshake {
+            protocol_version: HELPER_IPC_PROTOCOL_VERSION,
+            miner_pid: std::process::id(),
+            devices: vec![pin0.clone()],
+        },
+    )
+    .unwrap();
+    let ack: OcHelperResponse = read_helper_frame(&mut raw_stream).unwrap();
+    assert!(matches!(ack, OcHelperResponse::HandshakeAck { .. }));
+
+    // Apply an OC mutation so rollback is observable.
+    let spec = GpuOcSpec {
+        lcore_mhz: Some(2100),
+        ..Default::default()
+    };
+    write_helper_frame(
+        &mut raw_stream,
+        &OcHelperRequest::ApplyOc {
+            pci_bus_id: pci.clone(),
+            uuid: pin0.uuid.clone(),
+            spec,
+        },
+    )
+    .unwrap();
+    let apply_resp: OcHelperResponse = read_helper_frame(&mut raw_stream).unwrap();
+    assert!(
+        matches!(apply_resp, OcHelperResponse::OcApplied { ref result } if result.status == OcApplyStatus::Applied),
+        "expected OcApplied(Applied), got {apply_resp:?}"
+    );
+    assert!(backend.rolled_back.lock().unwrap().is_empty());
+
+    // Declare a 64 KiB frame and trickle 1 byte every 50 ms (faster than the 200 ms poll slice).
+    let t0 = Instant::now();
+    raw_stream.write_all(&65_536u32.to_be_bytes()).unwrap();
+    let mut rolled_back = false;
+    while t0.elapsed() < Duration::from_secs(3) {
+        let _ = raw_stream.write_all(b" ");
+        if !backend.rolled_back.lock().unwrap().is_empty() {
+            rolled_back = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        rolled_back,
+        "slow-read trickle must trigger deadline disconnect and OC rollback within 3 s"
+    );
+    assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci]);
+
+    drop(raw_stream);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+

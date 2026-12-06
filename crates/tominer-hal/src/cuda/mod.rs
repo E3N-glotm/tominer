@@ -922,7 +922,8 @@ impl CudaDevice {
                 g.remove(pos);
             }
         }
-        let _ = self.unload_module(module);
+        // SAFETY: `module` was just removed from `self.loaded_modules` so it is unloaded once.
+        let _ = unsafe { self.unload_module(module) };
     }
 
     /// Loads the `compact128` 6-kernel CUDA module (`cuda-sm{86,89,120}-compact128-v1`,
@@ -1177,7 +1178,9 @@ impl Drop for CudaDevice {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
         for m in mods {
-            let _ = self.unload_module(m);
+            // SAFETY: Device context was synchronized above and `loaded_modules` was drained,
+            // so each tracked `CUmodule` is idle and unloaded exactly once.
+            let _ = unsafe { self.unload_module(m) };
         }
     }
 }
@@ -1281,7 +1284,7 @@ impl GpuDevice for CudaDevice {
         })
     }
 
-    fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> {
+    unsafe fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> {
         if buf.ptr == 0 {
             return Ok(());
         }
@@ -1321,7 +1324,7 @@ impl GpuDevice for CudaDevice {
         })
     }
 
-    fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError> {
+    unsafe fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError> {
         if buf.host_ptr.is_null() {
             return Ok(());
         }
@@ -1371,7 +1374,7 @@ impl GpuDevice for CudaDevice {
         )
     }
 
-    fn memcpy_htod_async(
+    unsafe fn memcpy_htod_async(
         &self,
         dst: DeviceBuf,
         src: &[u8],
@@ -1402,7 +1405,7 @@ impl GpuDevice for CudaDevice {
         )
     }
 
-    fn memcpy_dtoh_async(
+    unsafe fn memcpy_dtoh_async(
         &self,
         dst: &mut [u8],
         src: DeviceBuf,
@@ -1470,7 +1473,7 @@ impl GpuDevice for CudaDevice {
         self.load_module_with_format(code_obj, is_ptx)
     }
 
-    fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError> {
+    unsafe fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError> {
         if module.0 == 0 {
             return Ok(());
         }
@@ -1589,7 +1592,7 @@ impl GpuDevice for CudaDevice {
         Ok(StreamHandle(stream as usize as u64))
     }
 
-    fn destroy_stream(&self, stream: StreamHandle) -> Result<(), HalError> {
+    unsafe fn destroy_stream(&self, stream: StreamHandle) -> Result<(), HalError> {
         if stream.0 == 0 {
             return Ok(());
         }
@@ -1647,7 +1650,7 @@ impl GpuDevice for CudaDevice {
         Ok(EventHandle(event as usize as u64))
     }
 
-    fn destroy_event(&self, event: EventHandle) -> Result<(), HalError> {
+    unsafe fn destroy_event(&self, event: EventHandle) -> Result<(), HalError> {
         if event.0 == 0 {
             return Ok(());
         }

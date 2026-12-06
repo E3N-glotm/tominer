@@ -18,6 +18,41 @@ pub mod traits;
 
 use tracing::{debug, warn};
 
+/// Dynamically loads a system/vendor GPU driver shared library while preventing Windows DLL
+/// search-order hijacking.
+///
+/// On Windows, bare DLL filenames (`nvcuda.dll`, `amdhip64*.dll`) are loaded strictly from
+/// `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`); explicit paths restrict dependent DLL lookup to
+/// the DLL's own directory and `System32`.
+///
+/// # Safety
+/// Same as [`libloading::Library::new`]: executing the library's loader initialization routines
+/// (`DllMain` / ELF constructors) must be safe.
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub(crate) unsafe fn load_system_library(
+    path: &str,
+) -> Result<libloading::Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let is_bare_name = std::path::Path::new(path).components().count() == 1
+            && !path.contains('/')
+            && !path.contains('\\');
+        let flags = if is_bare_name {
+            LOAD_LIBRARY_SEARCH_SYSTEM32
+        } else {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+        };
+        libloading::os::windows::Library::load_with_flags(path, flags)
+            .map(libloading::Library::from)
+    }
+    #[cfg(not(windows))]
+    {
+        libloading::Library::new(path)
+    }
+}
+
 pub use bundle::{
     build_bundle, BundleBuildInput, BundleEntry, BundleFormat, BundleHeader, BundleManifest,
     BundleRole, VerifiedBundle, ELF_MACHINE_AMDGPU, ELF_MACHINE_CUDA, HOST_OS_ABI_ELF64,

@@ -381,7 +381,14 @@ impl PreparedGpuJob {
                     "dense A noise buffers were already released".into(),
                 ));
             }
-            dev.memcpy_htod_async(self.a_noise_seed_buf, &a_noise_seed, stream)?;
+            // SAFETY: `self.a_noise_seed_buf` and `stream` are valid handles; `stream_synchronize`
+            // immediately completes the 32-byte HtoD DMA before stack-local `a_noise_seed` can
+            // go out of scope (preventing async DMA stack use-after-return under HIP/ROCm), while
+            // the follow-up permutation and noise-expansion kernels still execute asynchronously.
+            unsafe {
+                dev.memcpy_htod_async(self.a_noise_seed_buf, &a_noise_seed, stream)?;
+            }
+            dev.stream_synchronize(stream)?;
 
             let gen_perm_fn = dev.get_function(jobprep_mod, "prl_jobprep_gen_perm")?;
             let expand_fn = dev.get_function(jobprep_mod, "prl_jobprep_expand_noise")?;
@@ -468,7 +475,9 @@ impl PreparedGpuJob {
     /// RDNA3/4) to reclaim dense `N * K` VRAM while preserving all Merkle trees and metadata.
     pub fn release_noise_b_t(&mut self, dev: &dyn GpuDevice) {
         if self.noise_b_t_buf.ptr != 0 {
-            let _ = dev.free_device(self.noise_b_t_buf);
+            // SAFETY: Caller synchronizes GPU streams before releasing per-job buffers;
+            // pointer is immediately zeroed to prevent double-free.
+            let _ = unsafe { dev.free_device(self.noise_b_t_buf) };
             self.noise_b_t_buf = DeviceBuf { ptr: 0, bytes: 0 };
         }
     }
@@ -476,7 +485,8 @@ impl PreparedGpuJob {
     /// Releases `noise_a_buf` early when a backend owns dedicated packed per-slot A buffers.
     pub fn release_noise_a(&mut self, dev: &dyn GpuDevice) {
         if self.noise_a_buf.ptr != 0 {
-            let _ = dev.free_device(self.noise_a_buf);
+            // SAFETY: Uniquely owned buffer zeroed immediately to prevent double-free.
+            let _ = unsafe { dev.free_device(self.noise_a_buf) };
             self.noise_a_buf = DeviceBuf { ptr: 0, bytes: 0 };
         }
     }
@@ -486,11 +496,13 @@ impl PreparedGpuJob {
     pub fn release_per_nonce_scratch(&mut self, dev: &dyn GpuDevice) {
         self.release_noise_a(dev);
         if self.perm_a_buf.ptr != 0 {
-            let _ = dev.free_device(self.perm_a_buf);
+            // SAFETY: Uniquely owned scratch buffer zeroed immediately to prevent double-free.
+            let _ = unsafe { dev.free_device(self.perm_a_buf) };
             self.perm_a_buf = DeviceBuf { ptr: 0, bytes: 0 };
         }
         if self.a_noise_seed_buf.ptr != 0 {
-            let _ = dev.free_device(self.a_noise_seed_buf);
+            // SAFETY: Uniquely owned scratch buffer zeroed immediately to prevent double-free.
+            let _ = unsafe { dev.free_device(self.a_noise_seed_buf) };
             self.a_noise_seed_buf = DeviceBuf { ptr: 0, bytes: 0 };
         }
     }
@@ -515,7 +527,8 @@ impl PreparedGpuJob {
             self.b_noise_seed_buf,
         ] {
             if buf.ptr != 0 {
-                let _ = dev.free_device(buf);
+                // SAFETY: `self.freed` guards single-free and early-released fields were zeroed.
+                let _ = unsafe { dev.free_device(buf) };
             }
         }
     }
@@ -645,7 +658,8 @@ pub fn prepare_gpu_job_with_options(
         fn drop(&mut self) {
             if let Some(buf) = self.buf.take() {
                 if buf.ptr != 0 {
-                    let _ = self.dev.free_device(buf);
+                    // SAFETY: `Option::take` ensures unique single-free on rollback or scope exit.
+                    let _ = unsafe { self.dev.free_device(buf) };
                 }
             }
         }
@@ -799,7 +813,12 @@ pub fn prepare_gpu_job_with_options(
             .as_ref()
             .map_or(k_job_buf, DeviceBufGuard::buf);
 
-        dev.memcpy_htod_async(k_job_buf, &job_key, stream)?;
+        // SAFETY: `k_job_buf` and `stream` are valid; synchronize immediately so stack-local
+        // `job_key` is never read after an early `?` error return or scope exit.
+        unsafe {
+            dev.memcpy_htod_async(k_job_buf, &job_key, stream)?;
+        }
+        dev.stream_synchronize(stream)?;
 
         if base_fill == 0 {
             // Verify GPU `prl_jobprep_zero_cv` matches host `compute_zero_cv_cache`.
@@ -1089,7 +1108,12 @@ fn expand_b_noise_on_stream(
     k: u32,
     rank: u32,
 ) -> Result<(), JobPrepError> {
-    dev.memcpy_htod_async(b_noise_seed_buf, b_noise_seed, stream)?;
+    // SAFETY: `b_noise_seed_buf` and `stream` are valid; synchronize immediately so caller's
+    // `b_noise_seed` borrow completes before any follow-up call can fail or return early.
+    unsafe {
+        dev.memcpy_htod_async(b_noise_seed_buf, b_noise_seed, stream)?;
+    }
+    dev.stream_synchronize(stream)?;
 
     let gen_perm_fn = dev.get_function(jobprep_mod, "prl_jobprep_gen_perm")?;
     let expand_fn = dev.get_function(jobprep_mod, "prl_jobprep_expand_noise")?;
@@ -1844,5 +1868,115 @@ mod tests {
         );
         dense_job.free_all(dev.as_ref());
         assert_eq!(dev.free_and_total_vram().unwrap().0, free_initial);
+    }
+
+    #[test]
+    fn prepare_nonce_on_stream_synchronizes_htod_before_returning() {
+        use std::sync::Mutex;
+        use tominer_hal::{
+            CompiledLane, ComputeBackend, EventHandle, EventSync, FunctionHandle, GpuIdentity,
+            HalError, LaneProfile, MemoryClockSnapshot, MockBackend, PinnedBuf, StreamPriority,
+            SyncPolicy, VerifiedBundle, VramQuarantine,
+        };
+
+        struct RecordingDevice {
+            inner: Box<dyn GpuDevice>,
+            id: GpuIdentity,
+            ops: Mutex<Vec<&'static str>>,
+        }
+
+        impl GpuDevice for RecordingDevice {
+            fn identity(&self) -> &GpuIdentity { &self.id }
+            fn make_current(&self) -> Result<(), HalError> { self.inner.make_current() }
+            fn free_and_total_vram(&self) -> Result<(u64, u64), HalError> { self.inner.free_and_total_vram() }
+            fn alloc_device(&self, bytes: usize, align: usize) -> Result<DeviceBuf, HalError> { self.inner.alloc_device(bytes, align) }
+            unsafe fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> { unsafe { self.inner.free_device(buf) } }
+            fn alloc_pinned_mapped(&self, bytes: usize) -> Result<PinnedBuf, HalError> { self.inner.alloc_pinned_mapped(bytes) }
+            unsafe fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError> { unsafe { self.inner.free_pinned_mapped(buf) } }
+            fn memcpy_htod(&self, dst: DeviceBuf, src: &[u8]) -> Result<(), HalError> { self.inner.memcpy_htod(dst, src) }
+            fn memcpy_dtoh(&self, dst: &mut [u8], src: DeviceBuf) -> Result<(), HalError> { self.inner.memcpy_dtoh(dst, src) }
+            unsafe fn memcpy_htod_async(&self, dst: DeviceBuf, src: &[u8], stream: StreamHandle) -> Result<(), HalError> {
+                self.ops.lock().unwrap().push("htod_async");
+                unsafe { self.inner.memcpy_htod_async(dst, src, stream) }
+            }
+            unsafe fn memcpy_dtoh_async(&self, dst: &mut [u8], src: DeviceBuf, stream: StreamHandle) -> Result<(), HalError> {
+                unsafe { self.inner.memcpy_dtoh_async(dst, src, stream) }
+            }
+            fn memset_d32_async(&self, dst: DeviceBuf, value: u32, count: usize, stream: StreamHandle) -> Result<(), HalError> {
+                self.inner.memset_d32_async(dst, value, count, stream)
+            }
+            fn load_module_bytes(&self, code_obj: &[u8]) -> Result<ModuleHandle, HalError> { self.inner.load_module_bytes(code_obj) }
+            unsafe fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError> { unsafe { self.inner.unload_module(module) } }
+            fn get_function(&self, module: ModuleHandle, name: &str) -> Result<FunctionHandle, HalError> { self.inner.get_function(module, name) }
+            unsafe fn launch_kernel(&self, func: FunctionHandle, dims: LaunchDims, shared_mem_bytes: u32, stream: StreamHandle, kernel_params: &mut [*mut c_void]) -> Result<(), HalError> {
+                self.ops.lock().unwrap().push("launch");
+                unsafe { self.inner.launch_kernel(func, dims, shared_mem_bytes, stream, kernel_params) }
+            }
+            fn create_stream(&self, priority: StreamPriority) -> Result<StreamHandle, HalError> { self.inner.create_stream(priority) }
+            unsafe fn destroy_stream(&self, stream: StreamHandle) -> Result<(), HalError> { unsafe { self.inner.destroy_stream(stream) } }
+            fn stream_synchronize(&self, stream: StreamHandle) -> Result<(), HalError> {
+                self.ops.lock().unwrap().push("stream_sync");
+                self.inner.stream_synchronize(stream)
+            }
+            fn stream_wait_event(&self, stream: StreamHandle, event: EventHandle) -> Result<(), HalError> { self.inner.stream_wait_event(stream, event) }
+            fn device_synchronize(&self) -> Result<(), HalError> { self.inner.device_synchronize() }
+            fn create_event(&self, blocking: bool) -> Result<EventHandle, HalError> { self.inner.create_event(blocking) }
+            unsafe fn destroy_event(&self, event: EventHandle) -> Result<(), HalError> { unsafe { self.inner.destroy_event(event) } }
+            fn event_record(&self, event: EventHandle, stream: StreamHandle) -> Result<(), HalError> { self.inner.event_record(event, stream) }
+            fn event_query(&self, event: EventHandle) -> Result<bool, HalError> { self.inner.event_query(event) }
+            fn event_synchronize(&self, event: EventHandle) -> Result<(), HalError> { self.inner.event_synchronize(event) }
+            fn configure_l2_persistence(&self, stream: StreamHandle, base_ptr: u64, bytes: usize, hit_ratio: f32) -> Result<usize, HalError> {
+                self.inner.configure_l2_persistence(stream, base_ptr, bytes, hit_ratio)
+            }
+            fn reset_l2_persistence(&self, stream: StreamHandle) -> Result<(), HalError> { self.inner.reset_l2_persistence(stream) }
+            fn probe_loaded_clocks(&self, stream: StreamHandle) -> Result<MemoryClockSnapshot, HalError> { self.inner.probe_loaded_clocks(stream) }
+            fn load_lane(&self, bundle: &VerifiedBundle, clock: MemoryClockSnapshot, override_profile: Option<LaneProfile>) -> Result<Box<dyn CompiledLane>, HalError> {
+                self.inner.load_lane(bundle, clock, override_profile)
+            }
+            fn vram_quarantine(&self) -> &dyn VramQuarantine { self.inner.vram_quarantine() }
+            fn create_event_sync(&self, policy: SyncPolicy) -> Result<Box<dyn EventSync>, HalError> { self.inner.create_event_sync(policy) }
+        }
+
+        let backend = MockBackend::single_rx6700xt();
+        let raw_id = backend.enumerate_devices().unwrap()[0].clone();
+        let inner = backend.open_device(&raw_id).unwrap();
+        let stream = inner.create_stream(StreamPriority::Low).unwrap();
+        let mod_h = inner.load_module_bytes(b"fake").unwrap();
+        let header = [0x22u8; 76];
+        let job = prepare_gpu_job_with_options(
+            inner.as_ref(),
+            mod_h,
+            stream,
+            &header,
+            QualifiedProfile::SelfTestCompact.params(),
+            JobPrepOptions {
+                cert_version: 3,
+                verify_merkle_parity: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut non_mock_id = raw_id;
+        non_mock_id.name = "Simulated HIP GPU".into();
+        let rec = RecordingDevice {
+            inner,
+            id: non_mock_id,
+            ops: Mutex::new(Vec::new()),
+        };
+
+        let seed = job
+            .prepare_nonce_on_stream(&rec, mod_h, stream, 7, 3)
+            .expect("prepare_nonce_on_stream");
+        let ops = rec.ops.lock().unwrap().clone();
+        assert_eq!(
+            ops,
+            vec!["htod_async", "stream_sync", "launch", "launch"],
+            "stack-local a_noise_seed HtoD DMA must be synchronized before returning or launching kernels"
+        );
+        let mut dev_seed = [0u8; 32];
+        rec.memcpy_dtoh(&mut dev_seed, job.a_noise_seed_buf).unwrap();
+        assert_eq!(dev_seed, seed);
+        job.free_all(&rec);
     }
 }

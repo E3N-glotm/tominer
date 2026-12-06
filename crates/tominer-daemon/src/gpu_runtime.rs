@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use tokio::sync::{mpsc, watch};
@@ -119,12 +119,12 @@ pub struct GpuComputeTarget {
     pub bundle: Arc<VerifiedBundle>,
 }
 
-/// Watchdog heartbeat entry tracked per active GPU thread (`pci`, `name`, `last_progress_epoch_ms`, `active_mining`).
+/// Watchdog heartbeat entry tracked per active GPU thread (`pci`, `name`, `last_progress_mono_ms`, `active_mining`).
 #[derive(Clone)]
 pub struct GpuWatchdogHandle {
     pub pci_bus_id: PciBusId,
     pub device_name: String,
-    pub last_progress_epoch_ms: Arc<AtomicU64>,
+    pub last_progress_mono_ms: Arc<AtomicU64>,
     pub active_mining: Arc<AtomicBool>,
 }
 
@@ -676,7 +676,9 @@ where
         let wd_handle = GpuWatchdogHandle {
             pci_bus_id: target.identity.pci_bdf.to_pci_bus_id(),
             device_name: target.identity.name.clone(),
-            last_progress_epoch_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+            last_progress_mono_ms: Arc::new(AtomicU64::new(
+                tominer_pearl::meter::monotonic_now_ms(),
+            )),
             active_mining: Arc::new(AtomicBool::new(false)),
         };
         let wd_for_thread = wd_handle.clone();
@@ -807,7 +809,8 @@ fn run_single_gpu_loop<F>(
     let shadow_stream = match dev.create_stream(StreamPriority::Low) {
         Ok(s) => s,
         Err(err) => {
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(active_stream) };
             retire_self(&format!("create_stream(Low) failed: {err}"));
             return;
         }
@@ -843,8 +846,10 @@ fn run_single_gpu_loop<F>(
                 });
             }
             Err(err) => {
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
+                // SAFETY: Stream is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                // SAFETY: Stream is idle/synchronized; destroyed once.
+                let _ = unsafe { dev.destroy_stream(active_stream) };
                 retire_self(&format!("post-fault VRAM quarantine check failed: {err}"));
                 return;
             }
@@ -855,8 +860,10 @@ fn run_single_gpu_loop<F>(
     let lane = match dev.load_lane(&bundle, clock, None) {
         Ok(l) => l,
         Err(err) => {
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(shadow_stream) };
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(active_stream) };
             retire_self(&format!("load_lane failed: {err}"));
             return;
         }
@@ -927,7 +934,8 @@ fn run_single_gpu_loop<F>(
                         error = %spec_err,
                         "compact128 specialized lane self-test failed; unloading and falling back to standard lane"
                     );
-                    let _ = dev.unload_module(mod_h);
+                    // SAFETY: Module unloaded once on startup fallback before any kernel launch.
+                    let _ = unsafe { dev.unload_module(mod_h) };
                     update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
                         g.active_lane = Some(lane.artifact_id().to_string());
                     });
@@ -943,8 +951,10 @@ fn run_single_gpu_loop<F>(
                             error = %fb_err,
                             "fallback lane self-test also failed"
                         );
-                        let _ = dev.destroy_stream(shadow_stream);
-                        let _ = dev.destroy_stream(active_stream);
+                        // SAFETY: Stream is idle/synchronized; destroyed once.
+                        let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                        // SAFETY: Stream is idle/synchronized; destroyed once.
+                        let _ = unsafe { dev.destroy_stream(active_stream) };
                         retire_self(&format!("specialized lane self-test failed: {fb_err}"));
                         return;
                     }
@@ -956,8 +966,10 @@ fn run_single_gpu_loop<F>(
                         error = %spec_err,
                         "specialized lane self-test failed"
                     );
-                    let _ = dev.destroy_stream(shadow_stream);
-                    let _ = dev.destroy_stream(active_stream);
+                    // SAFETY: Stream is idle/synchronized; destroyed once.
+                    let _ = unsafe { dev.destroy_stream(shadow_stream) };
+                    // SAFETY: Stream is idle/synchronized; destroyed once.
+                    let _ = unsafe { dev.destroy_stream(active_stream) };
                     retire_self(&format!("specialized lane self-test failed: {spec_err}"));
                     return;
                 }
@@ -973,8 +985,10 @@ fn run_single_gpu_loop<F>(
             );
         }
         Err(err) => {
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(shadow_stream) };
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(active_stream) };
             retire_self(&format!("startup self-test failed: {err}"));
             return;
         }
@@ -993,8 +1007,10 @@ fn run_single_gpu_loop<F>(
     let cancel_pinned = match dev.alloc_pinned_mapped(64) {
         Ok(p) => p,
         Err(err) => {
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(shadow_stream) };
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(active_stream) };
             retire_self(&format!("alloc_pinned_mapped(cancel_epoch) failed: {err}"));
             return;
         }
@@ -1016,9 +1032,12 @@ fn run_single_gpu_loop<F>(
         Ok(p) => p,
         Err(err) => {
             abort_fanout.unregister_gpu(gpu_idx);
-            let _ = dev.free_pinned_mapped(cancel_pinned);
-            let _ = dev.destroy_stream(shadow_stream);
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: GPU unregistered from abort fanout and streams idle before freeing once.
+            let _ = unsafe { dev.free_pinned_mapped(cancel_pinned) };
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(shadow_stream) };
+            // SAFETY: Stream is idle/synchronized; destroyed once.
+            let _ = unsafe { dev.destroy_stream(active_stream) };
             retire_self(&format!("GpuExecutionPipeline init failed: {err}"));
             return;
         }
@@ -1073,8 +1092,8 @@ fn run_single_gpu_loop<F>(
             );
             watchdog.active_mining.store(false, Ordering::Release);
             watchdog
-                .last_progress_epoch_ms
-                .store(now_epoch_ms(), Ordering::Release);
+                .last_progress_mono_ms
+                .store(tominer_pearl::meter::monotonic_now_ms(), Ordering::Release);
             let reasons = pause_mask.map(|m| m.active_reasons()).unwrap_or_default();
             update_gpu_snapshot(&snapshot, Some(&pci_bus_id), gpu_idx, |g| {
                 g.status = GpuLifecycleState::Paused;
@@ -1104,8 +1123,8 @@ fn run_single_gpu_loop<F>(
                                 nonce_part.reset_for_new_job();
                             }
                             watchdog
-                                .last_progress_epoch_ms
-                                .store(now_epoch_ms(), Ordering::Release);
+                                .last_progress_mono_ms
+                                .store(tominer_pearl::meter::monotonic_now_ms(), Ordering::Release);
                             watchdog.active_mining.store(true, Ordering::Release);
                         }
                         Err(err) => {
@@ -1125,8 +1144,8 @@ fn run_single_gpu_loop<F>(
                     pipeline.clear_job(dev.as_ref(), active_stream, shadow_stream);
                     watchdog.active_mining.store(false, Ordering::Release);
                     watchdog
-                        .last_progress_epoch_ms
-                        .store(now_epoch_ms(), Ordering::Release);
+                        .last_progress_mono_ms
+                        .store(tominer_pearl::meter::monotonic_now_ms(), Ordering::Release);
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -1136,8 +1155,8 @@ fn run_single_gpu_loop<F>(
         if pipeline.active_job().is_none() {
             watchdog.active_mining.store(false, Ordering::Release);
             watchdog
-                .last_progress_epoch_ms
-                .store(now_epoch_ms(), Ordering::Release);
+                .last_progress_mono_ms
+                .store(tominer_pearl::meter::monotonic_now_ms(), Ordering::Release);
             thread::sleep(Duration::from_millis(25));
             continue;
         }
@@ -1159,8 +1178,8 @@ fn run_single_gpu_loop<F>(
         match step_res {
             Ok(out) => {
                 watchdog
-                    .last_progress_epoch_ms
-                    .store(pipeline.last_progress_epoch_ms(), Ordering::Release);
+                    .last_progress_mono_ms
+                    .store(pipeline.last_progress_mono_ms(), Ordering::Release);
                 if out.cancelled {
                     continue;
                 }
@@ -1224,16 +1243,12 @@ fn run_single_gpu_loop<F>(
     watchdog.active_mining.store(false, Ordering::Release);
     abort_fanout.unregister_gpu(gpu_idx);
     pipeline.teardown(dev.as_ref(), active_stream, shadow_stream);
-    let _ = dev.free_pinned_mapped(cancel_pinned);
-    let _ = dev.destroy_stream(shadow_stream);
-    let _ = dev.destroy_stream(active_stream);
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    // SAFETY: GPU unregistered from abort fanout and streams idle before freeing once.
+    let _ = unsafe { dev.free_pinned_mapped(cancel_pinned) };
+    // SAFETY: Stream is idle/synchronized; destroyed once.
+    let _ = unsafe { dev.destroy_stream(shadow_stream) };
+    // SAFETY: Stream is idle/synchronized; destroyed once.
+    let _ = unsafe { dev.destroy_stream(active_stream) };
 }
 
 fn update_rig_stage(snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>, stage: RuntimeStage) {
@@ -1505,7 +1520,9 @@ mod tests {
         let wd = GpuWatchdogHandle {
             pci_bus_id: pci.clone(),
             device_name: identity.name.clone(),
-            last_progress_epoch_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+            last_progress_mono_ms: Arc::new(AtomicU64::new(
+                tominer_pearl::meter::monotonic_now_ms(),
+            )),
             active_mining: Arc::new(AtomicBool::new(false)),
         };
 

@@ -126,24 +126,31 @@ impl SliceExecutor {
         let hit_count_buf = match dev.alloc_device(4, 64) {
             Ok(b) => b,
             Err(e) => {
-                let _ = dev.free_device(hit_ring_buf);
+                // SAFETY: `hit_ring_buf` was just allocated with no GPU work enqueued.
+                let _ = unsafe { dev.free_device(hit_ring_buf) };
                 return Err(e.into());
             }
         };
         let bound_le_buf = match dev.alloc_device(32, 64) {
             Ok(b) => b,
             Err(e) => {
-                let _ = dev.free_device(hit_count_buf);
-                let _ = dev.free_device(hit_ring_buf);
+                // SAFETY: Buffers were just allocated with no GPU work enqueued; freed once.
+                unsafe {
+                    let _ = dev.free_device(hit_count_buf);
+                    let _ = dev.free_device(hit_ring_buf);
+                }
                 return Err(e.into());
             }
         };
         let gemm_fn = match dev.get_function(lane.gemm_module(), lane.gemm_symbol()) {
             Ok(f) => f,
             Err(e) => {
-                let _ = dev.free_device(bound_le_buf);
-                let _ = dev.free_device(hit_count_buf);
-                let _ = dev.free_device(hit_ring_buf);
+                // SAFETY: Buffers were just allocated with no GPU work enqueued; freed once.
+                unsafe {
+                    let _ = dev.free_device(bound_le_buf);
+                    let _ = dev.free_device(hit_count_buf);
+                    let _ = dev.free_device(hit_ring_buf);
+                }
                 return Err(e.into());
             }
         };
@@ -371,9 +378,12 @@ impl SliceExecutor {
             return;
         }
         self.freed = true;
-        let _ = dev.free_device(self.bound_le_buf);
-        let _ = dev.free_device(self.hit_count_buf);
-        let _ = dev.free_device(self.hit_ring_buf);
+        // SAFETY: `self.freed` guarantees single-free after caller synchronized owning stream.
+        unsafe {
+            let _ = dev.free_device(self.bound_le_buf);
+            let _ = dev.free_device(self.hit_count_buf);
+            let _ = dev.free_device(self.hit_ring_buf);
+        }
     }
 }
 
@@ -918,7 +928,8 @@ fn run_cancel_probe(
         0, // expected_epoch=0 != *cancel_epoch_ptr=1 -> immediate cancel
     );
     let elapsed_ms = t0.elapsed().as_millis() as u64;
-    let _ = dev.free_pinned_mapped(pinned);
+    // SAFETY: `execute_slice` synchronized the stream before returning; `pinned` is freed once.
+    let _ = unsafe { dev.free_pinned_mapped(pinned) };
     res?;
 
     if elapsed_ms > Duration::from_millis(CANCEL_PROBE_MAX_MS).as_millis() as u64 {

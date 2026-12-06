@@ -139,9 +139,10 @@ impl CudaApi {
 
         let mut last_err = String::from("unsupported OS for NVIDIA CUDA");
         for path in candidates {
-            // SAFETY: Loading the system NVIDIA CUDA user-mode driver shared library via `dlopen`.
+            // SAFETY: Loading the system NVIDIA CUDA user-mode driver shared library via `dlopen`
+            // (or strictly from `System32` on Windows via `LOAD_LIBRARY_SEARCH_SYSTEM32`).
             // Every symbol is resolved individually with its exact C ABI signature before use.
-            match unsafe { Library::new(path) } {
+            match unsafe { crate::load_system_library(path) } {
                 Ok(lib) => {
                     debug!(library = path, "Loaded NVIDIA CUDA Driver API library");
                     return Self::from_library(Arc::new(lib), path.to_string());

@@ -67,7 +67,7 @@ pub enum PoolSwitchCommand {
 }
 
 /// Full configuration for [`PoolManager`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PoolManagerConfig {
     pub pools: Vec<PoolUri>,
     pub identity: PoolIdentity,
@@ -93,6 +93,21 @@ pub struct PoolManagerConfig {
     pub max_difficulty: Option<f64>,
     pub diff_factor: Option<f64>,
     pub connector: ConnectorConfig,
+}
+
+impl std::fmt::Debug for PoolManagerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolManagerConfig")
+            .field("pools", &self.pools)
+            .field("identity", &self.identity)
+            .field("password", &"[REDACTED]")
+            .field("agent", &self.agent)
+            .field("legacy_auth", &self.legacy_auth)
+            .field("job_timeout", &self.job_timeout)
+            .field("dry_run", &self.dry_run)
+            .field("connector", &self.connector)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PoolManagerConfig {

@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::Engine;
-use bincode::Options;
 use bytes::BytesMut;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -14,8 +13,9 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tominer_core::protocol::{
-    nbits_to_target_be, ActiveJob, ChallengeSolution, ChallengeTask, PearlMiningParams, PlainProof,
-    PoolIdentity, ProofEncoding, ProtocolError, MAX_SUPPORTED_CERT_VERSION,
+    decode_plain_proof_bincode, encode_plain_proof_bincode, nbits_to_target_be, ActiveJob,
+    ChallengeSolution, ChallengeTask, PearlMiningParams, PlainProof, PoolIdentity, ProofEncoding,
+    ProtocolError, MAX_SUPPORTED_CERT_VERSION,
 };
 use tracing::{debug, warn};
 
@@ -631,7 +631,8 @@ pub fn encode_plain_proof(
 ) -> Result<String, CodecError> {
     proof.validate_structure()?;
 
-    let raw = bincode::serialize(proof).map_err(|e| CodecError::ProofEncode(e.to_string()))?;
+    let raw =
+        encode_plain_proof_bincode(proof).map_err(|e| CodecError::ProofEncode(e.to_string()))?;
     let compressed = match encoding {
         ProofEncoding::Raw => raw,
         ProofEncoding::Zstd => {
@@ -706,11 +707,7 @@ pub fn decode_plain_proof(
         }
     };
 
-    let proof: PlainProof = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .with_limit(MAX_DECOMPRESSED_BYTES as u64)
-        .deserialize(&raw)
+    let proof = decode_plain_proof_bincode(&raw, MAX_DECOMPRESSED_BYTES)
         .map_err(|e| CodecError::ProofDecode(format!("bincode deserialize failed: {e}")))?;
     proof.validate_structure()?;
     Ok(proof)

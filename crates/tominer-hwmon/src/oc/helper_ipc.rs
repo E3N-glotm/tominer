@@ -10,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(any(unix, windows))]
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tominer_core::types::PciBusId;
@@ -159,6 +160,10 @@ pub fn write_helper_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io
     writer.flush()
 }
 
+/// Default maximum total wall-clock duration allowed to finish receiving a single IPC frame
+/// once its first byte has arrived (`5 s`), preventing slow-read trickle DoS.
+pub const DEFAULT_MAX_FRAME_READ_DURATION: Duration = Duration::from_secs(5);
+
 /// Persistent per-connection incremental reader for 4-byte big-endian length-prefixed JSON
 /// helper IPC frames.
 ///
@@ -171,6 +176,7 @@ pub struct HelperFrameReader {
     header_filled: usize,
     expected_len: Option<usize>,
     payload: Vec<u8>,
+    frame_started_at: Option<Instant>,
 }
 
 impl HelperFrameReader {
@@ -181,7 +187,12 @@ impl HelperFrameReader {
 
     /// Returns `true` if partial header or payload bytes of an in-flight frame are buffered.
     pub fn has_partial_frame(&self) -> bool {
-        self.header_filled > 0 || !self.payload.is_empty()
+        self.header_filled > 0 || self.expected_len.is_some() || !self.payload.is_empty()
+    }
+
+    /// Returns the monotonic timestamp when the first byte of the current partial frame arrived.
+    pub fn frame_started_at(&self) -> Option<Instant> {
+        self.frame_started_at
     }
 
     /// Discards any buffered partial frame state.
@@ -189,6 +200,7 @@ impl HelperFrameReader {
         self.header_filled = 0;
         self.expected_len = None;
         self.payload.clear();
+        self.frame_started_at = None;
     }
 
     /// Incrementally reads the next bounded length-prefixed JSON frame from `reader`.
@@ -209,7 +221,12 @@ impl HelperFrameReader {
                         "EOF while reading helper IPC frame header",
                     ));
                 }
-                Ok(n) => self.header_filled += n,
+                Ok(n) => {
+                    if self.frame_started_at.is_none() {
+                        self.frame_started_at = Some(Instant::now());
+                    }
+                    self.header_filled += n;
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
@@ -252,6 +269,147 @@ impl HelperFrameReader {
         let bytes = std::mem::take(&mut self.payload);
         self.header_filled = 0;
         self.expected_len = None;
+        self.frame_started_at = None;
+
+        serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    /// Incrementally reads the next bounded frame while enforcing:
+    /// - A total per-frame completion deadline (`max_frame_duration` from the first byte received),
+    /// - A hard `session_deadline` (e.g., dead-man OC rollback lease expiry),
+    /// - Per-read timeout slicing capped at `min(poll_slice, deadline - now)` via `set_read_timeout`,
+    /// - Cooperative cancellation via `should_abort` between every read call (so slow 1-byte
+    ///   trickles cannot defeat `SIGTERM` or extend `lease_duration`).
+    ///
+    /// On frame or session deadline expiry, returns [`io::ErrorKind::TimedOut`] with
+    /// [`Self::frame_started_at`] retained so callers can distinguish slow-frame deadline expiry
+    /// from an idle poll timeout.
+    pub fn read_frame_with_deadline<R, T, FSet, FAbort>(
+        &mut self,
+        reader: &mut R,
+        max_frame_duration: Duration,
+        session_deadline: Instant,
+        poll_slice: Duration,
+        mut set_read_timeout: FSet,
+        should_abort: FAbort,
+    ) -> io::Result<T>
+    where
+        R: Read,
+        T: for<'de> Deserialize<'de>,
+        FSet: FnMut(&mut R, Duration) -> io::Result<()>,
+        FAbort: Fn() -> bool,
+    {
+        let mut last_timeout: Option<Duration> = None;
+        let check_and_arm = |started: Option<Instant>,
+                             reader: &mut R,
+                             last_timeout: &mut Option<Duration>,
+                             set_timeout: &mut FSet|
+         -> io::Result<()> {
+            if should_abort() {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "helper IPC read aborted by shutdown",
+                ));
+            }
+            let now = Instant::now();
+            if let Some(s) = started {
+                if let Some(frame_deadline) = s.checked_add(max_frame_duration) {
+                    if now >= frame_deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "helper IPC frame read deadline exceeded",
+                        ));
+                    }
+                }
+            }
+            if now >= session_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "helper IPC session lease deadline exceeded",
+                ));
+            }
+            let effective_deadline = started
+                .and_then(|s| s.checked_add(max_frame_duration))
+                .map_or(session_deadline, |fd| fd.min(session_deadline));
+            let remaining = effective_deadline.saturating_duration_since(now);
+            let slice = poll_slice.min(remaining).max(Duration::from_millis(1));
+            if *last_timeout != Some(slice) {
+                set_timeout(reader, slice)?;
+                *last_timeout = Some(slice);
+            }
+            Ok(())
+        };
+
+        while self.header_filled < 4 {
+            check_and_arm(
+                self.frame_started_at,
+                reader,
+                &mut last_timeout,
+                &mut set_read_timeout,
+            )?;
+            match reader.read(&mut self.header[self.header_filled..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF while reading helper IPC frame header",
+                    ));
+                }
+                Ok(n) => {
+                    if self.frame_started_at.is_none() {
+                        self.frame_started_at = Some(Instant::now());
+                    }
+                    self.header_filled += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let target_len = match self.expected_len {
+            Some(len) => len,
+            None => {
+                let len = u32::from_be_bytes(self.header) as usize;
+                if len == 0 || len > MAX_HELPER_FRAME_BYTES {
+                    self.reset();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid helper IPC frame length {len}"),
+                    ));
+                }
+                self.expected_len = Some(len);
+                self.payload.clear();
+                self.payload.reserve(len.min(8192));
+                len
+            }
+        };
+
+        let mut chunk = [0u8; 8192];
+        while self.payload.len() < target_len {
+            check_and_arm(
+                self.frame_started_at,
+                reader,
+                &mut last_timeout,
+                &mut set_read_timeout,
+            )?;
+            let want = (target_len - self.payload.len()).min(chunk.len());
+            match reader.read(&mut chunk[..want]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF while reading helper IPC frame payload",
+                    ));
+                }
+                Ok(n) => self.payload.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let bytes = std::mem::take(&mut self.payload);
+        self.header_filled = 0;
+        self.expected_len = None;
+        self.frame_started_at = None;
 
         serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
@@ -747,5 +905,109 @@ mod tests {
         let got2: OcHelperRequest = frame_reader.read_frame(&mut reader).unwrap();
         assert_eq!(got2, msg2);
         assert!(!frame_reader.has_partial_frame());
+    }
+
+    #[test]
+    fn slow_trickle_reader_hits_total_frame_deadline_promptly() {
+        struct TrickleReader {
+            data: Vec<u8>,
+            pos: usize,
+            delay_per_byte: Duration,
+        }
+        impl Read for TrickleReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                std::thread::sleep(self.delay_per_byte);
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+
+        // Frame declares 1024-byte payload; trickling 1 byte every 25 ms would take ~25 s without
+        // a total per-frame deadline (each individual read is well under poll_slice = 200 ms).
+        let mut wire = Vec::with_capacity(4 + 1024);
+        wire.extend_from_slice(&1024u32.to_be_bytes());
+        wire.resize(4 + 1024, b' ');
+
+        let mut trickle = TrickleReader {
+            data: wire,
+            pos: 0,
+            delay_per_byte: Duration::from_millis(25),
+        };
+        let mut frame_reader = HelperFrameReader::new();
+        let max_frame = Duration::from_millis(120);
+        let session_deadline = Instant::now() + Duration::from_secs(30);
+        let mut observed_timeouts = Vec::new();
+        let t0 = Instant::now();
+        let err = frame_reader
+            .read_frame_with_deadline::<_, OcHelperRequest, _, _>(
+                &mut trickle,
+                max_frame,
+                session_deadline,
+                Duration::from_millis(200),
+                |_r, d| {
+                    observed_timeouts.push(d);
+                    Ok(())
+                },
+                || false,
+            )
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("frame read deadline"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trickle read should abort near {max_frame:?}, took {elapsed:?}"
+        );
+        assert!(frame_reader.frame_started_at().is_some());
+        // Verify per-read timeout shrank below poll_slice as deadline approached.
+        assert!(observed_timeouts
+            .iter()
+            .any(|&d| d < Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn slow_trickle_reader_honors_shutdown_abort_between_bytes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct AbortOnThirdByte {
+            calls: usize,
+            abort: std::sync::Arc<AtomicBool>,
+        }
+        impl Read for AbortOnThirdByte {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 3 {
+                    self.abort.store(true, Ordering::Release);
+                }
+                buf[0] = 0x00;
+                Ok(1)
+            }
+        }
+
+        let abort = std::sync::Arc::new(AtomicBool::new(false));
+        let mut reader = AbortOnThirdByte {
+            calls: 0,
+            abort: std::sync::Arc::clone(&abort),
+        };
+        let mut frame_reader = HelperFrameReader::new();
+        let err = frame_reader
+            .read_frame_with_deadline::<_, OcHelperRequest, _, _>(
+                &mut reader,
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(30),
+                Duration::from_millis(200),
+                |_r, _d| Ok(()),
+                || abort.load(Ordering::Acquire),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(reader.calls, 3);
     }
 }

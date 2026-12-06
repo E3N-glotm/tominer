@@ -310,7 +310,8 @@ fn execute_gpu_self_test(
     let shadow_stream = match dev.create_stream(tominer_hal::StreamPriority::Low) {
         Ok(s) => s,
         Err(e) => {
-            let _ = dev.destroy_stream(active_stream);
+            // SAFETY: Stream was just created with no GPU work in flight; destroyed once.
+            let _ = unsafe { dev.destroy_stream(active_stream) };
             return Err(Box::new((rep, format!("create_stream(Low) failed: {e}"))));
         }
     };
@@ -372,7 +373,8 @@ fn execute_gpu_self_test(
                 .map_err(|e| format!("alloc L2 test buffer failed: {e}"))?;
             let cfg_res = dev.configure_l2_persistence(active_stream, tmp_buf.ptr, test_bytes, 0.75);
             let _ = dev.reset_l2_persistence(active_stream);
-            let _ = dev.free_device(tmp_buf);
+            // SAFETY: Self-test temporary allocation is idle and freed once.
+            let _ = unsafe { dev.free_device(tmp_buf) };
             let pinned = cfg_res.map_err(|e| format!("configure_l2_persistence failed: {e}"))?;
             rep.l2_persist_tested_bytes = Some(pinned);
         }
@@ -445,8 +447,11 @@ fn execute_gpu_self_test(
         Ok(())
     })();
 
-    let _ = dev.destroy_stream(shadow_stream);
-    let _ = dev.destroy_stream(active_stream);
+    // SAFETY: Both self-test streams are synchronized and destroyed once.
+    unsafe {
+        let _ = dev.destroy_stream(shadow_stream);
+        let _ = dev.destroy_stream(active_stream);
+    }
 
     match res {
         Ok(()) => {
@@ -487,7 +492,8 @@ fn run_bounded_vram_check(
                 Ok(b) => slabs.push(b),
                 Err(e) => {
                     for s in slabs {
-                        let _ = dev.free_device(s);
+                        // SAFETY: Partial allocation rollback before any kernel launched; freed once.
+                        let _ = unsafe { dev.free_device(s) };
                     }
                     return Err(format!("alloc vram_check slab failed: {e}"));
                 }
@@ -498,7 +504,8 @@ fn run_bounded_vram_check(
             Ok(b) => b,
             Err(e) => {
                 for s in slabs {
-                    let _ = dev.free_device(s);
+                    // SAFETY: Partial allocation rollback before any kernel launched; freed once.
+                    let _ = unsafe { dev.free_device(s) };
                 }
                 return Err(format!("alloc vram_check flags failed: {e}"));
             }
@@ -584,13 +591,17 @@ fn run_bounded_vram_check(
             Ok(bad)
         })();
 
-        let _ = dev.free_device(flags_buf);
-        for slab in slabs {
-            let _ = dev.free_device(slab);
+        // SAFETY: `vram_check` synchronized `stream` after every pass; buffers freed once.
+        unsafe {
+            let _ = dev.free_device(flags_buf);
+            for slab in slabs {
+                let _ = dev.free_device(slab);
+            }
         }
         run_res
     })();
 
-    let _ = dev.unload_module(module);
+    // SAFETY: All `vram_check` streams synchronized; module unloaded once.
+    let _ = unsafe { dev.unload_module(module) };
     res
 }

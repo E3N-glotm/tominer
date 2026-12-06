@@ -3,9 +3,21 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Returns milliseconds elapsed since an arbitrary process-local monotonic origin.
+///
+/// Backed by [`Instant`], so NTP or RTC wall-clock steps forward or backward can never
+/// false-trigger or blind the GPU freeze watchdog.
+pub fn monotonic_now_ms() -> u64 {
+    let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 
 const TAU_1M_SECS: f64 = 60.0;
 const TAU_15M_SECS: f64 = 900.0;
@@ -123,7 +135,7 @@ pub struct GpuHashrateMeter {
     ewma_15m: EwmaWindow,
     ewma_1h: EwmaWindow,
     ewma_6h: EwmaWindow,
-    last_progress_epoch_ms: AtomicU64,
+    last_progress_mono_ms: AtomicU64,
 }
 
 impl Default for GpuHashrateMeter {
@@ -159,7 +171,7 @@ impl GpuHashrateMeter {
             ewma_15m: EwmaWindow::new(TAU_15M_SECS),
             ewma_1h: EwmaWindow::new(TAU_1H_SECS),
             ewma_6h: EwmaWindow::new(TAU_6H_SECS),
-            last_progress_epoch_ms: AtomicU64::new(now_epoch_ms()),
+            last_progress_mono_ms: AtomicU64::new(monotonic_now_ms()),
         }
     }
 
@@ -170,8 +182,8 @@ impl GpuHashrateMeter {
         }
         self.paused = paused;
         if !paused {
-            self.last_progress_epoch_ms
-                .store(now_epoch_ms(), Ordering::Release);
+            self.last_progress_mono_ms
+                .store(monotonic_now_ms(), Ordering::Release);
         }
     }
 
@@ -200,8 +212,8 @@ impl GpuHashrateMeter {
         self.total_slice_ms += dt_secs * 1_000.0;
 
         if delta_work > 0 {
-            self.last_progress_epoch_ms
-                .store(now_epoch_ms(), Ordering::Release);
+            self.last_progress_mono_ms
+                .store(monotonic_now_ms(), Ordering::Release);
         }
 
         if !self.paused && dt_secs > 0.0 {
@@ -247,9 +259,10 @@ impl GpuHashrateMeter {
         self.consecutive_compute_errors = self.consecutive_compute_errors.saturating_add(1);
     }
 
-    /// Returns the freeze-watchdog heartbeat timestamp in Unix epoch milliseconds.
-    pub fn last_progress_epoch_ms(&self) -> u64 {
-        self.last_progress_epoch_ms.load(Ordering::Acquire)
+    /// Returns the freeze-watchdog heartbeat timestamp in process-local monotonic milliseconds
+    /// (on the same clock as [`monotonic_now_ms`]).
+    pub fn last_progress_mono_ms(&self) -> u64 {
+        self.last_progress_mono_ms.load(Ordering::Acquire)
     }
 
     /// Sets total `1x` protocol work units (`tiles_per_nonce * work_per_tile`) for the active
@@ -291,10 +304,11 @@ impl GpuHashrateMeter {
         self.prof_blake3_hits = self.prof_blake3_hits.saturating_add(blake3_hits);
     }
 
-    /// Returns seconds elapsed since the last strictly positive GPU work delta.
+    /// Returns seconds elapsed since the last strictly positive GPU work delta using a
+    /// monotonic clock immune to wall-clock adjustments.
     pub fn secs_since_last_progress(&self) -> u64 {
-        let now = now_epoch_ms();
-        let last = self.last_progress_epoch_ms();
+        let now = monotonic_now_ms();
+        let last = self.last_progress_mono_ms();
         now.saturating_sub(last) / 1_000
     }
 
@@ -365,13 +379,6 @@ impl GpuHashrateMeter {
     }
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +409,24 @@ mod tests {
         assert!((prof.d2h_ms - 0.5).abs() < 1e-9);
         assert!((prof.sync_wait_ms - 0.5).abs() < 1e-9);
         assert_eq!(prof.blake3_hits, 7);
+    }
+
+    #[test]
+    fn watchdog_progress_clock_is_monotonic_and_not_unix_epoch() {
+        let t0 = monotonic_now_ms();
+        // Process-local monotonic origin starts near 0, never near Unix epoch (~1.7e12 ms).
+        assert!(t0 < 86_400_000, "unexpected wall-clock value {t0}");
+        let mut meter = GpuHashrateMeter::new();
+        let initial = meter.last_progress_mono_ms();
+        assert!(initial >= t0);
+        std::thread::sleep(Duration::from_millis(15));
+        // Zero-work slice must NOT refresh watchdog progress.
+        meter.record_slice(0, 100, Duration::from_millis(15)).unwrap();
+        assert_eq!(meter.last_progress_mono_ms(), initial);
+        // Positive-work slice advances monotonic progress.
+        meter.record_slice(1, 100, Duration::from_millis(15)).unwrap();
+        let after = meter.last_progress_mono_ms();
+        assert!(after > initial);
+        assert!(monotonic_now_ms() >= after);
     }
 }

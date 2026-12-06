@@ -255,14 +255,39 @@ impl fmt::Display for ProxyDnsMode {
     }
 }
 
+/// Redacts embedded `user:pass@` credentials from a raw proxy URI before debug logging.
+pub(crate) fn redact_proxy_uri(raw: &str) -> String {
+    let (scheme, rest) = match raw.find("://") {
+        Some(idx) => (&raw[..idx + 3], &raw[idx + 3..]),
+        None => ("", raw),
+    };
+    if let Some(at) = rest.rfind('@') {
+        format!("{scheme}[REDACTED]@{}", &rest[at + 1..])
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Parsed SOCKS5 proxy configuration supporting `socks5://`, `socks5h://`, and bare `host:port`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
     pub dns_mode: ProxyDnsMode,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("dns_mode", &self.dns_mode)
+            .finish()
+    }
 }
 
 impl ProxyConfig {
@@ -765,7 +790,7 @@ impl FromStr for LogRotation {
 }
 
 /// Optional CLI overrides supplied by `tominer-daemon` (`clap`) into [`resolve_config`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct CliOverrides {
     pub urls: Option<Vec<String>>,
     pub user: Option<String>,
@@ -841,6 +866,31 @@ pub struct CliOverrides {
     pub reboot_script: Option<PathBuf>,
 }
 
+impl fmt::Debug for CliOverrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliOverrides")
+            .field("urls", &self.urls)
+            .field("user", &self.user)
+            .field("worker", &self.worker)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("dns_over_https", &self.dns_over_https)
+            .field("doh_urls", &self.doh_urls)
+            .field("proxy", &self.proxy.as_deref().map(redact_proxy_uri))
+            .field("proxy_user", &self.proxy_user)
+            .field(
+                "proxy_pass",
+                &self.proxy_pass.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy_dns", &self.proxy_dns)
+            .field("api_bind", &self.api_bind)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_control", &self.api_control)
+            .field("state_dir", &self.state_dir)
+            .field("devices", &self.devices)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Optional Wave-2 CLI overrides kept separate from [`CliOverrides`] so legacy callers constructing
 /// full `CliOverrides` struct literals keep compiling cleanly.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -890,7 +940,7 @@ impl ResolvedGpuOverride {
 }
 
 /// Fully resolved and validated runtime configuration produced by [`resolve_config`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ResolvedConfig {
     pub pools: Vec<PoolUri>,
     pub identity: PoolIdentity,
@@ -973,6 +1023,29 @@ pub struct ResolvedConfig {
     pub provenance: ConfigProvenance,
     pub active_overlay_oc: Option<std::collections::BTreeMap<String, OverlayGpuOc>>,
     pub gpu_overrides: Vec<ResolvedGpuOverride>,
+}
+
+impl fmt::Debug for ResolvedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedConfig")
+            .field("pools", &self.pools)
+            .field("identity", &self.identity)
+            .field("password", &"[REDACTED]")
+            .field("legacy_auth", &self.legacy_auth)
+            .field("job_timeout_secs", &self.job_timeout_secs)
+            .field("dns_over_https", &self.dns_over_https)
+            .field("doh_urls", &self.doh_urls)
+            .field("proxy", &self.proxy)
+            .field("api_bind", &self.api_bind)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_control", &self.api_control)
+            .field("api_stats_html", &self.api_stats_html)
+            .field("state_dir", &self.state_dir)
+            .field("devices", &self.devices)
+            .field("isolate_gpus", &self.isolate_gpus)
+            .field("dry_run", &self.dry_run)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Resolves all 5 configuration layers (`CLI > overlay > config.toml > TOMINER_* > defaults`),
@@ -2794,6 +2867,44 @@ mod tests {
             };
             let err = resolve_config(&cli, None, Some(&toml_cfg), &env).unwrap_err();
             assert_eq!(err.exit_code(), EXIT_ERROR);
+        }
+    }
+
+    #[test]
+    fn config_structs_debug_redact_secrets() {
+        let cli = CliOverrides {
+            urls: Some(vec!["stratum+tcp://127.0.0.1:3333".into()]),
+            user: Some("prl1qtest".into()),
+            password: Some("cli-pass-secret".into()),
+            proxy: Some("socks5://bob:cli-proxy-uri-secret@127.0.0.1:1080".into()),
+            proxy_pass: Some("cli-proxy-pass-secret".into()),
+            api_key: Some("cli-api-key-secret".into()),
+            ..Default::default()
+        };
+        let env = EnvConfig {
+            password: Some("env-pass-secret".into()),
+            proxy: Some("socks5://bob:env-proxy-uri-secret@127.0.0.1:1080".into()),
+            proxy_pass: Some("env-proxy-pass-secret".into()),
+            api_key: Some("env-api-key-secret".into()),
+            ..Default::default()
+        };
+        let resolved = resolve_config(&cli, None, None, &env).unwrap();
+
+        for (label, dbg) in [
+            ("CliOverrides", format!("{cli:?}")),
+            ("EnvConfig", format!("{env:?}")),
+            ("ResolvedConfig", format!("{resolved:?}")),
+            ("ProxyConfig", format!("{:?}", resolved.proxy)),
+        ] {
+            assert!(!dbg.contains("cli-pass-secret"), "{label}: {dbg}");
+            assert!(!dbg.contains("cli-proxy-uri-secret"), "{label}: {dbg}");
+            assert!(!dbg.contains("cli-proxy-pass-secret"), "{label}: {dbg}");
+            assert!(!dbg.contains("cli-api-key-secret"), "{label}: {dbg}");
+            assert!(!dbg.contains("env-pass-secret"), "{label}: {dbg}");
+            assert!(!dbg.contains("env-proxy-uri-secret"), "{label}: {dbg}");
+            assert!(!dbg.contains("env-proxy-pass-secret"), "{label}: {dbg}");
+            assert!(!dbg.contains("env-api-key-secret"), "{label}: {dbg}");
+            assert!(dbg.contains("[REDACTED]"), "{label}: {dbg}");
         }
     }
 }

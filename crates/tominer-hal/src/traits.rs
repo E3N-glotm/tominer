@@ -30,20 +30,46 @@ pub trait GpuDevice: Send {
 
     // Device & coherent pinned memory
     fn alloc_device(&self, bytes: usize, align: usize) -> Result<DeviceBuf, HalError>;
-    fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError>;
+    /// Frees a raw device memory allocation previously returned by [`Self::alloc_device`].
+    ///
+    /// # Safety
+    /// `buf` must be a live allocation (or null handle `ptr == 0`) owned by this device context,
+    /// must not be freed more than once, and no in-flight GPU kernel or async transfer may access
+    /// it during or after this call.
+    unsafe fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError>;
     fn alloc_pinned_mapped(&self, bytes: usize) -> Result<PinnedBuf, HalError>;
-    fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError>;
+    /// Frees a raw pinned/mapped host allocation previously returned by [`Self::alloc_pinned_mapped`].
+    ///
+    /// # Safety
+    /// `buf` must be a live allocation (or null handle) owned by this device context, must not be
+    /// freed more than once, and no host slice or in-flight GPU operation may access it during or
+    /// after this call.
+    unsafe fn free_pinned_mapped(&self, buf: PinnedBuf) -> Result<(), HalError>;
 
     // Host <-> Device transfers and device memset
     fn memcpy_htod(&self, dst: DeviceBuf, src: &[u8]) -> Result<(), HalError>;
     fn memcpy_dtoh(&self, dst: &mut [u8], src: DeviceBuf) -> Result<(), HalError>;
-    fn memcpy_htod_async(
+    /// Enqueues an asynchronous host-to-device DMA transfer on `stream`.
+    ///
+    /// # Safety
+    /// `dst` and `stream` must be valid live handles on this device, and the host memory backed by
+    /// `src` MUST remain valid, immutable, and unfreed until the transfer completes on `stream`
+    /// (e.g., via `stream_synchronize` or a recorded event synchronization). Passing a stack local
+    /// without synchronizing `stream` before returning is immediate undefined behavior under async
+    /// DMA engines such as HIP/ROCm.
+    unsafe fn memcpy_htod_async(
         &self,
         dst: DeviceBuf,
         src: &[u8],
         stream: StreamHandle,
     ) -> Result<(), HalError>;
-    fn memcpy_dtoh_async(
+    /// Enqueues an asynchronous device-to-host DMA transfer on `stream`.
+    ///
+    /// # Safety
+    /// `src` and `stream` must be valid live handles on this device, and the host memory backed by
+    /// `dst` MUST remain valid, exclusively writable (no concurrent host reads/writes), and
+    /// unfreed until the transfer completes on `stream`.
+    unsafe fn memcpy_dtoh_async(
         &self,
         dst: &mut [u8],
         src: DeviceBuf,
@@ -60,7 +86,12 @@ pub trait GpuDevice: Send {
     // Raw module & kernel launch surface (used by `tominer-pearl` for jobprep, gemm, challenge,
     // vram_check, clock_probe across HIP, CUDA, and Mock backends).
     fn load_module_bytes(&self, code_obj: &[u8]) -> Result<ModuleHandle, HalError>;
-    fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError>;
+    /// Unloads a compiled GPU module previously returned by [`Self::load_module_bytes`].
+    ///
+    /// # Safety
+    /// `module` must be a live handle (or `ModuleHandle(0)`) on this device, must not be unloaded
+    /// twice, and no in-flight kernel launch may still reference functions from `module`.
+    unsafe fn unload_module(&self, module: ModuleHandle) -> Result<(), HalError>;
     fn get_function(&self, module: ModuleHandle, name: &str) -> Result<FunctionHandle, HalError>;
 
     /// Launches a compiled GPU kernel function with caller-supplied parameter pointers.
@@ -79,13 +110,23 @@ pub trait GpuDevice: Send {
 
     // Streams & events
     fn create_stream(&self, priority: StreamPriority) -> Result<StreamHandle, HalError>;
-    fn destroy_stream(&self, stream: StreamHandle) -> Result<(), HalError>;
+    /// Destroys a raw GPU stream previously returned by [`Self::create_stream`].
+    ///
+    /// # Safety
+    /// `stream` must be a live handle (or `StreamHandle(0)`) on this device, must not be
+    /// destroyed twice, and must not be used by any concurrent or subsequent call.
+    unsafe fn destroy_stream(&self, stream: StreamHandle) -> Result<(), HalError>;
     fn stream_synchronize(&self, stream: StreamHandle) -> Result<(), HalError>;
     fn stream_wait_event(&self, stream: StreamHandle, event: EventHandle) -> Result<(), HalError>;
     fn device_synchronize(&self) -> Result<(), HalError>;
 
     fn create_event(&self, blocking: bool) -> Result<EventHandle, HalError>;
-    fn destroy_event(&self, event: EventHandle) -> Result<(), HalError>;
+    /// Destroys a raw GPU event previously returned by [`Self::create_event`].
+    ///
+    /// # Safety
+    /// `event` must be a live handle (or `EventHandle(0)`) on this device, must not be destroyed
+    /// twice, and must not be waited on or queried concurrently or subsequently.
+    unsafe fn destroy_event(&self, event: EventHandle) -> Result<(), HalError>;
     fn event_record(&self, event: EventHandle, stream: StreamHandle) -> Result<(), HalError>;
     /// Returns `Ok(true)` if the event has completed, `Ok(false)` if still in-flight.
     fn event_query(&self, event: EventHandle) -> Result<bool, HalError>;

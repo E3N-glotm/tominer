@@ -6,6 +6,7 @@ FROM docker.io/library/ubuntu:24.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TOMINER_LOG_LEVEL=info \
+    TOMINER_KERNEL_BUNDLE=/opt/tominer/tominer-hip.prlkb \
     HSA_ENABLE_SDMA=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
