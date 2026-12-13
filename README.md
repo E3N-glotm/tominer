@@ -89,7 +89,7 @@ Measured live on mainnet Pearl Stratum `v2` (`cert_version = 3`, `100%` CPU `pow
 
 ## Protocol & Execution Highlights
 
-- **Pearl Stratum `v2` (`cert_version = 3`):** Supports named-object `mining.authorize` (`type: "v2"`, raw uncompressed `bincode` `PlainProof` default up to `4 MiB` with negotiated `zstd`/`gzip` compression) and automatic same-socket v1 array fallback (`-L`/`--legacy-auth`), strict `76 B` hex header validation, `pearl.set_mining_params`, deduplicated/cancellable `pearl.challenge` solving, bounded no-replay `share_writer`, and fail-closed `cert_version > 3` guard.
+- **Pearl Stratum `v2` (`cert_version = 3`):** Supports named-object `mining.authorize` (`type: "v2"`, raw uncompressed `bincode` `PlainProof` default up to `4 MiB` with negotiated `zstd`/`gzip` compression, automatic compression-mismatch recovery for pools that expect `gzip`/`zstd` without advertising `"encoding"` such as HeroMiners, and explicit `--proof-encoding auto|raw|gzip|zstd` override) and automatic same-socket v1 array fallback (`-L`/`--legacy-auth`), strict `76 B` hex header validation, `pearl.set_mining_params`, deduplicated/cancellable `pearl.challenge` solving, bounded no-replay `share_writer`, and fail-closed `cert_version > 3` guard.
 - **GPU Merkle Commitment Offload:** Builds both `base_fill = 0` and `base_fill = +63` (`0x3F`) constant-matrix BLAKE3 Merkle trees on GPU (`prl_jobprep_zero_leaf_cvs` / `prl_jobprep_const_leaf_cvs`) with compact spine caching on host.
 - **`vram-guard` Auto-Geometry:** Automatically selects the highest-throughput qualified `(M, N, K, tile)` geometry fitting each GPU's free VRAM minus `512 MiB` headroom (or an explicit `--vram-budget-mib` cap) when the pool does not mandate fixed dimensions.
 - **Async 2-Slot Ping-Pong Graphs & Low-Latency Cancellation:** Pre-captures CUDA/HIP Graphs across ping-pong slots, overlaps next-nonce prep on a shadow stream, and uses device-VRAM `cancel_epoch` mirrors + chunked high-res event polling for `< 20 ms` cooperative job cancellation without PCIe coherent stalls.
@@ -183,6 +183,7 @@ user = "prl1qyourwalletaddress"
 worker = "rig0"
 password = "x"
 legacy_auth = false
+proof_encoding = "auto" # "auto", "raw", "gzip", "zstd" (or per-pool CSV e.g. "gzip,auto")
 job_timeout_secs = 180
 keepalive = false
 send_stales = false
@@ -264,7 +265,7 @@ schedule = "08:00-23:00"
 | Category | Key CLI Flags | Related `TOMINER_*` Env Vars |
 | --- | --- | --- |
 | **Config & Bundles** | `-c/--config <PATH>`, `-n/--dry-run`, `--kernel-bundle <PATH>` | `TOMINER_CONFIG`, `TOMINER_KERNEL_BUNDLE` |
-| **Pool & Protocol** | `-o/--url`, `-u/--user` *(verbatim)*, `-w/--worker`, `-p/--password`, `-L/--legacy-auth`, `-j/--job-timeout` *(180s)*, `--keepalive`, `--send-stales`, `--give-up-limit`, `--retry-time` *(5s)*, `--main-pool-reconnect` *(10m, min 2m)*, `--report-stats`, `--max-rejects` *(5, 0 disables)*, `--max-difficulty`, `--diff-factor` | `TOMINER_POOL`, `TOMINER_WALLET`, `TOMINER_WORKER`, `TOMINER_PASSWORD`, `TOMINER_JOB_TIMEOUT`, `TOMINER_MAIN_POOL_RECONNECT`, `TOMINER_MAX_REJECTS`, `TOMINER_MAX_DIFFICULTY`, `TOMINER_DIFF_FACTOR` |
+| **Pool & Protocol** | `-o/--url`, `-u/--user` *(verbatim)*, `-w/--worker`, `-p/--password`, `-L/--legacy-auth`, `--proof-encoding <auto\|raw\|gzip\|zstd>` *(or per-pool CSV)*, `-j/--job-timeout` *(180s)*, `--keepalive`, `--send-stales`, `--give-up-limit`, `--retry-time` *(5s)*, `--main-pool-reconnect` *(10m, min 2m)*, `--report-stats`, `--max-rejects` *(5, 0 disables)*, `--max-difficulty`, `--diff-factor` | `TOMINER_POOL`, `TOMINER_WALLET`, `TOMINER_WORKER`, `TOMINER_PASSWORD`, `TOMINER_PROOF_ENCODING`, `TOMINER_JOB_TIMEOUT`, `TOMINER_MAIN_POOL_RECONNECT`, `TOMINER_MAX_REJECTS`, `TOMINER_MAX_DIFFICULTY`, `TOMINER_DIFF_FACTOR` |
 | **Network Privacy** | `--dns-over-https <off\|on\|strict>`, `--doh-url <URL>`, `--proxy <socks5://[u:p@]h:p>`, `--proxy-user`, `--proxy-pass`, `--proxy-dns <remote\|local>` | `TOMINER_DNS_OVER_HTTPS`, `TOMINER_DOH_URL`, `TOMINER_PROXY`, `TOMINER_PROXY_DNS` |
 | **Devices & Recovery** | `-d/--devices <all\|0,1\|09:00.0>`, `--devices-pci <PCI_LIST>`, `--list-devices [--json]`, `--vram-budget-mib` *(alias `--vram-budget`)*, `--disable-gpu-amd`, `--disable-gpu-nvidia`, `--isolate-gpus`, `--enable-workers-ramp-up`, `--ramp-up-delay` *(2s)*, `--max-gpu-restarts` *(5)*, `--watchdog-timeout` *(120s, 0 disables)*, `--watchdog-script`, `--startup-script`, `--reboot-script`, `--strict-hooks` | `TOMINER_DEVICES`, `TOMINER_DEVICES_PCI`, `TOMINER_VRAM_BUDGET_MIB`, `TOMINER_ISOLATE_GPUS`, `TOMINER_RAMP_UP`, `TOMINER_DISABLE_GPU_AMD`, `TOMINER_DISABLE_GPU_NVIDIA`, `TOMINER_WATCHDOG_SCRIPT`, `TOMINER_STARTUP_SCRIPT`, `TOMINER_REBOOT_SCRIPT` |
 | **Thermals & Schedule** | `--gpu-fan`, `--gpu-fan-target`, `--gpu-fan-min` *(30%)*, `--gpu-fan-max` *(100%)*, `--gpu-temp-stop`, `--gpu-temp-start` *(default `stop - 10`)*, `--gpu-sensors-disable`, `--strict-thermals`, `--shutdown-temperature`, `--schedule <HH:MM-HH:MM>`, `--timezone <[+-]HH:MM>` | `TOMINER_TIMEZONE` |
@@ -344,7 +345,7 @@ cargo xtask package-release --json
 
 > **Packaging & Cross-Build Notes:**
 > - **Host-Path Scrubbing:** Always use `cargo xtask build-release` for distributable binaries; it remaps workspace, `.cargo`, and `.rustup` paths, strips symbol tables, and verifies zero leaked local paths in compiled output.
-> - **CUDA `--clang-ptx` vs. `nvcc`:** `--clang-ptx` builds forward-compatible PTX (`compute_75`/`80`/`89`/`90`/`120a`) without requiring CUDA Toolkit on the build host (triggering extended multi-geometry PTX JIT self-checks at runtime). Building with official NVIDIA `nvcc` adds native SM CUBINs alongside PTX.
+> - **CUDA `--clang-ptx` vs. `nvcc`:** `--clang-ptx` builds forward-compatible PTX (`compute_75`/`80`/`89`/`90`/`120a`) without requiring CUDA Toolkit on the build host (triggering extended multi-geometry PTX JIT self-checks at runtime). Building with official NVIDIA `nvcc` adds native SM CUBINs alongside PTX; when `clang++` is also on `PATH`, `xtask` probes each PTX architecture upfront and automatically falls back to `nvcc` for any target unsupported by that `clang++` (such as Visual Studio 2022's bundled LLVM 19 lacking `sm_120a`). Pass `--no-clang-ptx` or set `TOMINER_CLANG=none` to disable hybrid `clang++` PTX compilation completely and compile everything with `nvcc`.
 > - **Windows Cross-Compilation:** Build Windows `.exe` binaries from Linux via `cargo xtask build-release --target x86_64-pc-windows-gnu --json`. Cross-compiled MinGW binaries are **not** Authenticode-signed.
 
 ### Running Tests Locally

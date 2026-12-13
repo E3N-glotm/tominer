@@ -171,6 +171,11 @@ pub struct RunArgs {
     #[arg(short = 'L', long = "legacy-auth")]
     pub legacy_auth: bool,
 
+    /// Fallback V2 `plain_proof` encoding when pool omits `"encoding"` in `mining.authorize`
+    /// (`auto`, `raw`, `gzip`, `zstd`, or comma-separated per pool e.g. `gzip,auto`).
+    #[arg(long = "proof-encoding", value_name = "MODE")]
+    pub proof_encoding: Option<String>,
+
     /// Reconnect if no new job arrives within N seconds (0 disables; default 180).
     #[arg(short = 'j', long = "job-timeout", value_name = "SECS")]
     pub job_timeout: Option<u64>,
@@ -670,6 +675,7 @@ impl RunArgs {
             no_reset_on_exit: self.no_reset_on_exit.then_some(true),
             iter_profile: self.iter_profile.then_some(true),
             force_mclock_810: self.force_mclock_810.then_some(true),
+            proof_encoding: self.proof_encoding.clone(),
         }
     }
 

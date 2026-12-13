@@ -256,11 +256,23 @@ pub enum AuthorizeOutcome {
     Rejected { reason: String },
 }
 
-/// Evaluates a V2 `mining.authorize` response.
+/// Evaluates a V2 `mining.authorize` response, defaulting to [`ProofEncoding::Raw`] when the
+/// pool omits an explicit `"encoding"` field.
 pub fn parse_authorize_v2_response(
     result: Option<&Value>,
     error: Option<&Value>,
     raw: &Value,
+) -> AuthorizeOutcome {
+    parse_authorize_v2_response_with_default(result, error, raw, ProofEncoding::Raw)
+}
+
+/// Evaluates a V2 `mining.authorize` response, falling back to `default_encoding` whenever the
+/// pool accepts authorization without naming an explicit `"encoding"` field.
+pub fn parse_authorize_v2_response_with_default(
+    result: Option<&Value>,
+    error: Option<&Value>,
+    raw: &Value,
+    default_encoding: ProofEncoding,
 ) -> AuthorizeOutcome {
     if let Some(err) = error.filter(|v| !v.is_null()) {
         return AuthorizeOutcome::Rejected {
@@ -270,7 +282,7 @@ pub fn parse_authorize_v2_response(
 
     match result {
         Some(Value::Bool(true)) => {
-            // Check optional top-level "encoding" extension field; default to uncompressed raw bincode.
+            // Check optional top-level "encoding" extension field; otherwise use `default_encoding`.
             if let Some(enc_str) = raw.get("encoding").and_then(Value::as_str) {
                 match enc_str.parse::<ProofEncoding>() {
                     Ok(encoding) => AuthorizeOutcome::V2 { encoding },
@@ -280,7 +292,7 @@ pub fn parse_authorize_v2_response(
                 }
             } else {
                 AuthorizeOutcome::V2 {
-                    encoding: ProofEncoding::Raw,
+                    encoding: default_encoding,
                 }
             }
         }
@@ -307,7 +319,7 @@ pub fn parse_authorize_v2_response(
                         };
                     }
                 },
-                None => ProofEncoding::Raw,
+                None => default_encoding,
             };
             AuthorizeOutcome::V2 { encoding }
         }
@@ -1059,5 +1071,65 @@ mod tests {
             bad_reader.read_line().await,
             Err(CodecError::InvalidUtf8 { .. })
         ));
+    }
+
+    #[test]
+    fn parse_authorize_v2_response_with_default_honors_pool_advertisement_and_fallback() {
+        // Pool omits "encoding" with boolean result -> uses caller fallback.
+        let raw_bool = json!({"id": 1, "result": true, "error": null});
+        assert_eq!(
+            parse_authorize_v2_response_with_default(
+                raw_bool.get("result"),
+                raw_bool.get("error"),
+                &raw_bool,
+                ProofEncoding::Gzip,
+            ),
+            AuthorizeOutcome::V2 {
+                encoding: ProofEncoding::Gzip
+            }
+        );
+
+        // Pool omits "encoding" with object result -> uses caller fallback.
+        let raw_obj = json!({"id": 1, "result": {"authorized": true, "type": "v2"}, "error": null});
+        assert_eq!(
+            parse_authorize_v2_response_with_default(
+                raw_obj.get("result"),
+                raw_obj.get("error"),
+                &raw_obj,
+                ProofEncoding::Zstd,
+            ),
+            AuthorizeOutcome::V2 {
+                encoding: ProofEncoding::Zstd
+            }
+        );
+
+        // Pool explicitly advertises "encoding" inside result -> pool advertisement wins over fallback.
+        let raw_adv =
+            json!({"id": 1, "result": {"authorized": true, "encoding": "zstd"}, "error": null});
+        assert_eq!(
+            parse_authorize_v2_response_with_default(
+                raw_adv.get("result"),
+                raw_adv.get("error"),
+                &raw_adv,
+                ProofEncoding::Gzip,
+            ),
+            AuthorizeOutcome::V2 {
+                encoding: ProofEncoding::Zstd
+            }
+        );
+
+        // Pool explicitly advertises top-level "encoding" with bool result -> pool advertisement wins.
+        let raw_top = json!({"id": 1, "result": true, "encoding": "raw", "error": null});
+        assert_eq!(
+            parse_authorize_v2_response_with_default(
+                raw_top.get("result"),
+                raw_top.get("error"),
+                &raw_top,
+                ProofEncoding::Gzip,
+            ),
+            AuthorizeOutcome::V2 {
+                encoding: ProofEncoding::Raw
+            }
+        );
     }
 }

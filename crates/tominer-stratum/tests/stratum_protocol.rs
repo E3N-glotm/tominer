@@ -1537,3 +1537,346 @@ async fn malformed_and_unsupported_cert_version_notifies_do_not_reset_job_timeou
     assert_eq!(outcome.reason, SessionExitReason::JobTimeout);
     server.abort();
 }
+
+#[test]
+fn infer_required_encoding_from_reject_detects_gzip_zstd_and_ignores_unrelated() {
+    use tominer_stratum::{infer_required_encoding_from_reject, StratumDialect};
+
+    assert_eq!(
+        infer_required_encoding_from_reject(
+            StratumDialect::V2(ProofEncoding::Raw),
+            r#"{"code":20,"msg":"plain_proof gunzip failed: Z_DATA_ERROR"}"#,
+        ),
+        Some(ProofEncoding::Gzip)
+    );
+    // Already using gzip -> do not suggest gzip again.
+    assert_eq!(
+        infer_required_encoding_from_reject(
+            StratumDialect::V2(ProofEncoding::Gzip),
+            r#"{"code":20,"msg":"plain_proof gunzip failed: Z_DATA_ERROR"}"#,
+        ),
+        None
+    );
+    // Legacy V1 cannot switch V2 encoding.
+    assert_eq!(
+        infer_required_encoding_from_reject(
+            StratumDialect::LegacyV1,
+            "plain_proof gunzip failed: Z_DATA_ERROR",
+        ),
+        None
+    );
+    // Zstd mismatch detection.
+    assert_eq!(
+        infer_required_encoding_from_reject(
+            StratumDialect::V2(ProofEncoding::Raw),
+            "plain_proof zstd decompress error: unknown frame descriptor",
+        ),
+        Some(ProofEncoding::Zstd)
+    );
+    // Unrelated rejection reasons must never trigger encoding switches.
+    for unrelated in [
+        r#"{"code":21,"msg":"stale job"}"#,
+        r#"{"code":23,"msg":"low difficulty share"}"#,
+        r#"{"code":20,"msg":"duplicate share from worker gzip_rig"}"#,
+    ] {
+        assert_eq!(
+            infer_required_encoding_from_reject(StratumDialect::V2(ProofEncoding::Raw), unrelated),
+            None,
+            "unexpected encoding suggestion for: {unrelated}"
+        );
+    }
+}
+
+/// Issue #1 regression test: HeroMiners accepts V2 `mining.authorize` without naming an `"encoding"`,
+/// then rejects uncompressed shares with `plain_proof gunzip failed: Z_DATA_ERROR` and closes the socket.
+/// In default `auto` mode, `PoolManager` must auto-switch that pool to `gzip` and reconnect immediately
+/// without failing over to the backup pool or burning the retry backoff.
+#[tokio::test]
+async fn herominers_auto_recovers_from_gunzip_z_data_error_without_failover() {
+    let hero_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hero_addr = hero_listener.local_addr().unwrap();
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+
+    let hero_conns = Arc::new(AtomicUsize::new(0));
+    let backup_conns = Arc::new(AtomicUsize::new(0));
+    let decoded_proofs = Arc::new(Mutex::new(Vec::<PlainProof>::new()));
+
+    let hc = Arc::clone(&hero_conns);
+    let dp = Arc::clone(&decoded_proofs);
+    let hero_server = tokio::spawn(async move {
+        for conn_idx in 0..2usize {
+            let (mut sock, _) = hero_listener.accept().await.unwrap();
+            hc.fetch_add(1, Ordering::SeqCst);
+            let (rh, mut wh) = sock.split();
+            let mut reader = BufReader::new(rh);
+
+            let auth = read_json_line(&mut reader).await.unwrap();
+            assert_eq!(auth["method"], "mining.authorize");
+            // HeroMiners omits `"encoding"` completely.
+            write_json_line(&mut wh, &json!({"id": auth["id"], "result": true, "error": null}))
+                .await;
+            write_json_line(
+                &mut wh,
+                &json!({
+                    "id": null,
+                    "method": "mining.notify",
+                    "params": {
+                        "job_id": format!("hero-job-{conn_idx}"),
+                        "header": "aa".repeat(76),
+                        "target": "ff".repeat(32),
+                        "clean_jobs": true
+                    }
+                }),
+            )
+            .await;
+
+            let sub = read_json_line(&mut reader).await.unwrap();
+            assert_eq!(sub["method"], "mining.submit");
+            let b64 = sub["params"]["plain_proof"].as_str().unwrap();
+            match decode_plain_proof(b64, ProofEncoding::Gzip) {
+                Ok(proof) => {
+                    dp.lock().await.push(proof);
+                    write_json_line(
+                        &mut wh,
+                        &json!({"id": sub["id"], "result": true, "error": null}),
+                    )
+                    .await;
+                    // Keep socket open briefly until test completes.
+                    let _ = tokio::time::timeout(Duration::from_secs(2), read_json_line(&mut reader))
+                        .await;
+                }
+                Err(_) => {
+                    write_json_line(
+                        &mut wh,
+                        &json!({
+                            "id": sub["id"],
+                            "result": null,
+                            "error": {"code": 20, "msg": "plain_proof gunzip failed: Z_DATA_ERROR"}
+                        }),
+                    )
+                    .await;
+                    // Close socket immediately like HeroMiners does.
+                    drop(sock);
+                }
+            }
+        }
+    });
+
+    let bc = Arc::clone(&backup_conns);
+    let backup_server = tokio::spawn(async move {
+        if let Ok((_sock, _)) = backup_listener.accept().await {
+            bc.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let hero_uri = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", hero_addr.port())).unwrap();
+    let backup_uri =
+        PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", backup_addr.port())).unwrap();
+    let mut cfg = PoolManagerConfig::new(
+        vec![hero_uri, backup_uri],
+        PoolIdentity::resolve("prl1qhero", Some("rig0")).unwrap(),
+        "x",
+    );
+    // Strict thresholds prove the auto-recovery path neither counts as a failover strike nor sleeps 5 s.
+    cfg.give_up_limit = 1;
+    cfg.max_rejects = 1;
+    cfg.retry_time = Duration::from_secs(30);
+
+    let (handle, mgr_task) = PoolManager::spawn(cfg).unwrap();
+    let mut job_rx = handle.job_receiver();
+
+    // Wait for first job on connection 0 (initial raw encoding).
+    tokio::time::timeout(Duration::from_secs(3), job_rx.wait_for(|j| j.is_some()))
+        .await
+        .unwrap()
+        .unwrap();
+    let job0 = job_rx.borrow().clone().unwrap();
+    assert_eq!(job0.job_id, "hero-job-0");
+
+    // Submit share #1 -> rejected with Z_DATA_ERROR -> auto-reconnects to pool 0 with gzip.
+    handle
+        .submit_share(VerifiedShare {
+            pci_bus_id: PciBusId::parse("01:00.0").unwrap(),
+            job_id: job0.job_id.clone(),
+            job_generation: job0.job_generation,
+            plain_proof: sample_proof(0, 777),
+            reported_hs: 1200.0,
+        })
+        .unwrap();
+
+    // Must reconnect immediately (well under retry_time=30s) and deliver hero-job-1.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|jj| jj.job_id == "hero-job-1")),
+    )
+    .await
+    .expect("must auto-reconnect immediately with gzip without sleeping retry_time")
+    .unwrap();
+    let job1 = job_rx.borrow().clone().unwrap();
+
+    // Submit share #2 -> encoded as gzip -> accepted!
+    let expected = sample_proof(64, 888);
+    handle
+        .submit_share(VerifiedShare {
+            pci_bus_id: PciBusId::parse("01:00.0").unwrap(),
+            job_id: job1.job_id.clone(),
+            job_generation: job1.job_generation,
+            plain_proof: expected.clone(),
+            reported_hs: 1200.0,
+        })
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if handle.share_counters().accepted >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("gzip-encoded share must be accepted after auto-switch");
+
+    assert_eq!(hero_conns.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        backup_conns.load(Ordering::SeqCst),
+        0,
+        "must stay on primary pool rather than failing over to backup"
+    );
+    assert_eq!(handle.runtime_snapshot().load().index, 0);
+    assert_eq!(decoded_proofs.lock().await.as_slice(), &[expected]);
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), hero_server).await;
+    backup_server.abort();
+}
+
+/// Issue #1 explicit override test: `--proof-encoding gzip,raw` applies per-pool fallback encoding
+/// immediately on first share with zero rejects or disconnects.
+#[tokio::test]
+async fn explicit_per_pool_proof_encoding_works_on_first_share() {
+    use tominer_core::config::PerPoolProofEncoding;
+
+    let gzip_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gzip_addr = gzip_listener.local_addr().unwrap();
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raw_addr = raw_listener.local_addr().unwrap();
+
+    let gzip_conns = Arc::new(AtomicUsize::new(0));
+    let gc = Arc::clone(&gzip_conns);
+    let gzip_server = tokio::spawn(async move {
+        let (mut sock, _) = gzip_listener.accept().await.unwrap();
+        gc.fetch_add(1, Ordering::SeqCst);
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let auth = read_json_line(&mut reader).await.unwrap();
+        write_json_line(&mut wh, &json!({"id": auth["id"], "result": true, "error": null})).await;
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": {"job_id": "gz-job", "header": "bb".repeat(76), "target": "ff".repeat(32), "clean_jobs": true}}),
+        )
+        .await;
+        let sub = read_json_line(&mut reader).await.unwrap();
+        let b64 = sub["params"]["plain_proof"].as_str().unwrap();
+        decode_plain_proof(b64, ProofEncoding::Gzip).expect("pool 0 must receive gzip on first try");
+        write_json_line(&mut wh, &json!({"id": sub["id"], "result": true, "error": null})).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_json_line(&mut reader)).await;
+    });
+
+    let raw_server = tokio::spawn(async move {
+        let (mut sock, _) = raw_listener.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let auth = read_json_line(&mut reader).await.unwrap();
+        write_json_line(&mut wh, &json!({"id": auth["id"], "result": true, "error": null})).await;
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": {"job_id": "raw-job", "header": "cc".repeat(76), "target": "ff".repeat(32), "clean_jobs": true}}),
+        )
+        .await;
+        let sub = read_json_line(&mut reader).await.unwrap();
+        let b64 = sub["params"]["plain_proof"].as_str().unwrap();
+        decode_plain_proof(b64, ProofEncoding::Raw).expect("pool 1 must receive raw on first try");
+        write_json_line(&mut wh, &json!({"id": sub["id"], "result": true, "error": null})).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_json_line(&mut reader)).await;
+    });
+
+    let u0 = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", gzip_addr.port())).unwrap();
+    let u1 = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", raw_addr.port())).unwrap();
+    let mut cfg = PoolManagerConfig::new(vec![u0, u1], PoolIdentity::resolve("w", None).unwrap(), "x");
+    cfg.proof_encoding = PerPoolProofEncoding::parse("gzip,raw").unwrap();
+
+    let (handle, mgr_task) = PoolManager::spawn(cfg).unwrap();
+    let mut job_rx = handle.job_receiver();
+
+    // Pool 0 accepts gzip immediately with zero disconnects / rejects.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|jj| jj.job_id == "gz-job")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let j0 = job_rx.borrow().clone().unwrap();
+    handle
+        .submit_share(VerifiedShare {
+            pci_bus_id: PciBusId::parse("01:00.0").unwrap(),
+            job_id: j0.job_id,
+            job_generation: j0.job_generation,
+            plain_proof: sample_proof(0, 111),
+            reported_hs: 900.0,
+        })
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if handle.share_counters().accepted >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.share_counters().rejected, 0);
+    assert_eq!(gzip_conns.load(Ordering::SeqCst), 1);
+
+    // Switch to Pool 1 and confirm raw encoding applies immediately.
+    handle.switch_pool(PoolSwitchCommand::Index(1)).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|jj| jj.job_id == "raw-job")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let j1 = job_rx.borrow().clone().unwrap();
+    handle
+        .submit_share(VerifiedShare {
+            pci_bus_id: PciBusId::parse("01:00.0").unwrap(),
+            job_id: j1.job_id,
+            job_generation: j1.job_generation,
+            plain_proof: sample_proof(64, 222),
+            reported_hs: 900.0,
+        })
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if handle.share_counters().accepted >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.share_counters().rejected, 0);
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), gzip_server).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), raw_server).await;
+}

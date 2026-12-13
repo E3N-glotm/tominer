@@ -15,7 +15,7 @@ use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tominer_core::protocol::{
     difficulty_to_target_be, ActiveJob, ChallengeSolution, ChallengeTask, PearlMiningParams,
-    PoolIdentity, MAX_SUPPORTED_CERT_VERSION,
+    PoolIdentity, ProofEncoding, ProofEncodingPreference, MAX_SUPPORTED_CERT_VERSION,
 };
 use tominer_core::share_lifecycle::ShareCounters;
 use tominer_core::types::PoolRuntimeSnapshot;
@@ -23,9 +23,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::codec::{
     encode_authorize_v1, encode_authorize_v2, encode_challenge_response, encode_ping, encode_stats,
-    encode_subscribe, parse_authorize_v1_response, parse_authorize_v2_response, parse_challenge,
-    parse_mining_params, parse_notify, parse_rpc_line, parse_set_difficulty, AuthorizeOutcome,
-    BoundedLineReader, CodecError, RpcMessage, DEFAULT_AGENT, MAX_CONSECUTIVE_JSON_ERRORS,
+    encode_subscribe, parse_authorize_v1_response, parse_authorize_v2_response_with_default,
+    parse_challenge, parse_mining_params, parse_notify, parse_rpc_line, parse_set_difficulty,
+    AuthorizeOutcome, BoundedLineReader, CodecError, RpcMessage, DEFAULT_AGENT,
+    MAX_CONSECUTIVE_JSON_ERRORS,
 };
 use crate::net::NetStream;
 use crate::share_writer::{
@@ -173,6 +174,7 @@ pub struct SessionConfig {
     pub password: String,
     pub agent: String,
     pub legacy_auth: bool,
+    pub proof_encoding: ProofEncodingPreference,
     pub preferred_dialect: Option<StratumDialect>,
     pub job_timeout: Duration,
     pub keepalive: bool,
@@ -192,6 +194,7 @@ impl std::fmt::Debug for SessionConfig {
             .field("password", &"[REDACTED]")
             .field("agent", &self.agent)
             .field("legacy_auth", &self.legacy_auth)
+            .field("proof_encoding", &self.proof_encoding)
             .field("preferred_dialect", &self.preferred_dialect)
             .field("job_timeout", &self.job_timeout)
             .field("keepalive", &self.keepalive)
@@ -213,6 +216,7 @@ impl SessionConfig {
             password: password.into(),
             agent: DEFAULT_AGENT.to_string(),
             legacy_auth: false,
+            proof_encoding: ProofEncodingPreference::Auto,
             preferred_dialect: None,
             job_timeout: DEFAULT_JOB_TIMEOUT,
             keepalive: false,
@@ -258,7 +262,49 @@ pub enum SessionExitReason {
     UnackLimitExceeded,
     MaxRejectsExceeded,
     MaxDifficultyExceeded { difficulty: f64, limit: f64 },
+    /// Pool rejected a V2 share citing a proof compression mismatch (e.g. `gunzip failed: Z_DATA_ERROR`)
+    /// while `proof_encoding` is `auto`; signals [`crate::failover::PoolManager`] to reconnect with
+    /// `suggested`.
+    ProofEncodingMismatch {
+        current: ProofEncoding,
+        suggested: ProofEncoding,
+    },
     Drained,
+}
+
+/// Infers a required Pearl Stratum `v2` `"plain_proof"` compression codec from a pool share
+/// rejection reason when the pool did not advertise an `"encoding"` field during authorization
+/// (for example HeroMiners returning `plain_proof gunzip failed: Z_DATA_ERROR`).
+pub fn infer_required_encoding_from_reject(
+    dialect: StratumDialect,
+    reason: &str,
+) -> Option<ProofEncoding> {
+    let StratumDialect::V2(current) = dialect else {
+        return None;
+    };
+    let lower = reason.to_ascii_lowercase();
+    let has_decode_err = lower.contains("fail")
+        || lower.contains("invalid")
+        || lower.contains("decompress")
+        || lower.contains("decode")
+        || lower.contains("error")
+        || lower.contains("corrupt");
+
+    let wants_gzip = lower.contains("gunzip")
+        || lower.contains("z_data_error")
+        || lower.contains("not in gzip format")
+        || (lower.contains("gzip") && has_decode_err);
+    if wants_gzip && current != ProofEncoding::Gzip {
+        return Some(ProofEncoding::Gzip);
+    }
+
+    let wants_zstd = (lower.contains("zstd") || lower.contains("zstandard"))
+        && (has_decode_err || lower.contains("unknown frame"));
+    if wants_zstd && current != ProofEncoding::Zstd {
+        return Some(ProofEncoding::Zstd);
+    }
+
+    None
 }
 
 /// Successful authorization handshake result, carrying the negotiated dialect,
@@ -287,6 +333,15 @@ pub async fn authorize_stream(
     let start_legacy =
         config.legacy_auth || matches!(config.preferred_dialect, Some(StratumDialect::LegacyV1));
 
+    let default_v2_encoding = config
+        .proof_encoding
+        .explicit_encoding()
+        .or(match config.preferred_dialect {
+            Some(StratumDialect::V2(enc)) => Some(enc),
+            _ => None,
+        })
+        .unwrap_or(ProofEncoding::Raw);
+
     if !start_legacy {
         let auth_id = next_id;
         next_id += 1;
@@ -301,7 +356,12 @@ pub async fn authorize_stream(
         )
         .await?;
 
-        match parse_authorize_v2_response(result.as_ref(), error.as_ref(), &raw) {
+        match parse_authorize_v2_response_with_default(
+            result.as_ref(),
+            error.as_ref(),
+            &raw,
+            default_v2_encoding,
+        ) {
             AuthorizeOutcome::V2 { encoding } => {
                 info!(%encoding, "authorized Pearl Stratum v2 session");
                 return Ok(AuthorizedStream {
@@ -313,9 +373,9 @@ pub async fn authorize_stream(
                 });
             }
             AuthorizeOutcome::Accepted => {
-                info!("authorized Pearl Stratum v2 session (raw bincode)");
+                info!(encoding = %default_v2_encoding, "authorized Pearl Stratum v2 session");
                 return Ok(AuthorizedStream {
-                    dialect: StratumDialect::V2(tominer_core::protocol::ProofEncoding::Raw),
+                    dialect: StratumDialect::V2(default_v2_encoding),
                     reader,
                     writer: write_half,
                     next_req_id: next_id,
@@ -614,7 +674,20 @@ pub async fn run_authorized_session(
                             }
                             Ok(RpcMessage::Response { id, result, error, .. }) => {
                                 state.consecutive_json_errors = 0;
-                                handle_response(id, result, error, &mut state, &writer_handle, &ctx).await;
+                                if let Some(exit) = handle_response(
+                                    id,
+                                    result,
+                                    error,
+                                    dialect,
+                                    config.proof_encoding,
+                                    &mut state,
+                                    &writer_handle,
+                                    &ctx,
+                                )
+                                .await
+                                {
+                                    break exit;
+                                }
                             }
                             Err(CodecError::JsonParse(e)) => {
                                 state.consecutive_json_errors += 1;
@@ -748,6 +821,10 @@ async fn finish_session(
     if let Ok(mut slot) = ctx.active_writer.lock() {
         *slot = None;
     }
+    if matches!(reason, SessionExitReason::ProofEncodingMismatch { .. }) {
+        // Yield briefly so `share_writer` records the rejected SubmitAck before draining.
+        tokio::task::yield_now().await;
+    }
     writer_handle.trigger_drain(Duration::ZERO);
     if !writer_task.is_finished() {
         let _ = timeout(Duration::from_secs(2), writer_task).await;
@@ -780,6 +857,7 @@ struct ActiveSessionState {
     consecutive_json_errors: usize,
     keepalive_enabled: bool,
     warned_legacy_cert_version: bool,
+    warned_encoding_mismatch: bool,
     max_difficulty: Option<f64>,
     diff_factor: Option<f64>,
     pending_control_ids: BTreeMap<u64, PendingControl>,
@@ -816,6 +894,7 @@ impl ActiveSessionState {
             consecutive_json_errors: 0,
             keepalive_enabled,
             warned_legacy_cert_version: false,
+            warned_encoding_mismatch: false,
             max_difficulty,
             diff_factor,
             pending_control_ids: BTreeMap::new(),
@@ -1115,14 +1194,17 @@ async fn handle_notification(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_response(
     id: u64,
     result: Option<Value>,
     error: Option<Value>,
+    dialect: StratumDialect,
+    proof_encoding_pref: ProofEncodingPreference,
     state: &mut ActiveSessionState,
     writer_handle: &ShareWriterHandle,
     ctx: &SessionContext,
-) {
+) -> Option<SessionExitReason> {
     let has_error = error.as_ref().is_some_and(|v| !v.is_null());
 
     if let Some(ctrl) = state.pending_control_ids.remove(&id) {
@@ -1149,7 +1231,7 @@ async fn handle_response(
                 debug!(id, ?result, ?error, "mining.stats acknowledged");
             }
         }
-        return;
+        return None;
     }
 
     let accepted = !has_error && result == Some(Value::Bool(true));
@@ -1161,6 +1243,35 @@ async fn handle_response(
         None
     };
 
+    let mut mismatch_exit = None;
+    if !accepted {
+        if let Some(ref reason_str) = reason {
+            if let Some(suggested) = infer_required_encoding_from_reject(dialect, reason_str) {
+                let current = dialect.proof_encoding();
+                if proof_encoding_pref == ProofEncodingPreference::Auto {
+                    warn!(
+                        %current,
+                        %suggested,
+                        reason = %reason_str,
+                        "pool rejected share due to proof encoding mismatch; reconnecting with {suggested}"
+                    );
+                    mismatch_exit = Some(SessionExitReason::ProofEncodingMismatch {
+                        current,
+                        suggested,
+                    });
+                } else if !state.warned_encoding_mismatch {
+                    state.warned_encoding_mismatch = true;
+                    warn!(
+                        configured = %proof_encoding_pref,
+                        %suggested,
+                        reason = %reason_str,
+                        "pool rejected share with compression error; try --proof-encoding {suggested}"
+                    );
+                }
+            }
+        }
+    }
+
     writer_handle
         .notify_ack(SubmitAck {
             req_id: id,
@@ -1168,6 +1279,8 @@ async fn handle_response(
             reason,
         })
         .await;
+
+    mismatch_exit
 }
 
 fn scale_diff(raw_diff: f64, factor: Option<f64>) -> f64 {

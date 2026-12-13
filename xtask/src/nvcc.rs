@@ -85,8 +85,11 @@ pub enum NvccBuildError {
         source: std::io::Error,
     },
 
-    #[error("nvcc failed compiling '{source_file}' for '{arch}' (exit {code:?}):\n{stderr}")]
+    #[error(
+        "{compiler} failed compiling '{source_file}' for '{arch}' (exit {code:?}):\n{stderr}"
+    )]
     CompileFailed {
+        compiler: String,
         source_file: String,
         arch: String,
         code: Option<i32>,
@@ -116,6 +119,7 @@ pub struct NvccBuildOptions {
     pub keep_intermediates: bool,
     pub dry_run: bool,
     pub clang_ptx: bool,
+    pub no_clang_ptx: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -639,19 +643,52 @@ pub fn extract_ptx_entry_symbols(ptx_text: &str) -> BTreeSet<String> {
     syms
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClangEnvChoice {
+    AutoPath,
+    Disabled,
+    Explicit(PathBuf),
+}
+
+fn parse_clang_env(val: Option<&str>) -> ClangEnvChoice {
+    let Some(raw) = val else {
+        return ClangEnvChoice::AutoPath;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "none" | "off" | "0" | "false" | "disable" | "disabled"
+        )
+    {
+        return ClangEnvChoice::Disabled;
+    }
+    ClangEnvChoice::Explicit(PathBuf::from(trimmed))
+}
+
 pub fn find_clang() -> Result<PathBuf, NvccBuildError> {
-    if let Ok(env_path) = std::env::var("TOMINER_CLANG") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Ok(p);
+    match parse_clang_env(std::env::var("TOMINER_CLANG").ok().as_deref()) {
+        ClangEnvChoice::Disabled => Err(NvccBuildError::ClangNotFound),
+        ClangEnvChoice::Explicit(p) => {
+            if p.is_file() {
+                return Ok(p);
+            }
+            if let Ok(output) = Command::new(&p).arg("--version").output() {
+                if output.status.success() {
+                    return Ok(p);
+                }
+            }
+            Err(NvccBuildError::ClangNotFound)
+        }
+        ClangEnvChoice::AutoPath => {
+            if let Ok(output) = Command::new("clang++").arg("--version").output() {
+                if output.status.success() {
+                    return Ok(PathBuf::from("clang++"));
+                }
+            }
+            Err(NvccBuildError::ClangNotFound)
         }
     }
-    if let Ok(output) = Command::new("clang++").arg("--version").output() {
-        if output.status.success() {
-            return Ok(PathBuf::from("clang++"));
-        }
-    }
-    Err(NvccBuildError::ClangNotFound)
 }
 
 fn query_clang_version(compiler: &Path) -> Result<String, NvccBuildError> {
@@ -678,6 +715,149 @@ fn clang_ptx_arch_flag(spec_arch: &str) -> String {
     } else {
         spec_arch.to_string()
     }
+}
+
+fn first_diagnostic_line(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("compilation failed")
+        .to_string()
+}
+
+/// Probes whether `compiler` (`clang++`) supports NVPTX codegen for `(arch, needs_ptx65)` by
+/// compiling a minimal 1-line empty kernel to PTX.
+fn probe_clang_ptx_target(
+    compiler: &Path,
+    arch: &str,
+    needs_ptx65: bool,
+    scratch_dir: &Path,
+) -> Result<(), String> {
+    let probe_cu = scratch_dir.join("_tominer_clang_probe.cu");
+    let probe_ptx = scratch_dir.join("_tominer_clang_probe.ptx");
+    fs::write(
+        &probe_cu,
+        "extern \"C\" __attribute__((global)) void _tominer_probe() {}\n",
+    )
+    .map_err(|e| format!("failed to write clang probe source: {e}"))?;
+
+    let clang_arch = clang_ptx_arch_flag(arch);
+    let mut cmd = Command::new(compiler);
+    cmd.arg("-x")
+        .arg("cuda")
+        .arg("--cuda-device-only")
+        .arg(format!("--cuda-gpu-arch={clang_arch}"))
+        .arg("--cuda-path=/nonexistent")
+        .arg("-S")
+        .arg("-O1")
+        .arg("-std=c++17")
+        .arg("-nocudalib")
+        .arg("-nocudainc");
+    if needs_ptx65 {
+        cmd.args(["-Xclang", "-target-feature", "-Xclang", "+ptx65"]);
+    }
+    cmd.arg("-o").arg(&probe_ptx).arg(&probe_cu);
+
+    let res = match cmd.output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(first_diagnostic_line(&String::from_utf8_lossy(&out.stderr))),
+        Err(e) => Err(e.to_string()),
+    };
+
+    let _ = fs::remove_file(&probe_cu);
+    let _ = fs::remove_file(&probe_ptx);
+    res
+}
+
+fn run_nvcc_compile(
+    nvcc: &Path,
+    cuda_dir: &Path,
+    spec: &CudaArtifactSpec,
+    out_file: &Path,
+) -> Result<(), NvccBuildError> {
+    let mut cmd = Command::new(nvcc);
+    cmd.current_dir(cuda_dir)
+        .arg(spec.format.nvcc_flag())
+        .arg(format!("-arch={}", spec.arch))
+        .arg("-O3")
+        .arg("-std=c++17")
+        .arg("-I")
+        .arg(".");
+    for def in spec.extra_defines {
+        cmd.arg(def);
+    }
+    cmd.arg("-o").arg(out_file).arg(spec.source_file);
+
+    let output = cmd.output().map_err(|source| NvccBuildError::Io {
+        path: nvcc.to_path_buf(),
+        source,
+    })?;
+    if !output.status.success() {
+        return Err(NvccBuildError::CompileFailed {
+            compiler: "nvcc".to_string(),
+            source_file: spec.source_file.to_string(),
+            arch: spec.arch.to_string(),
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_clang_ptx_compile(
+    clang: &Path,
+    cuda_dir: &Path,
+    shim_inc_dir: &Path,
+    debug_prefix_map: &str,
+    file_prefix_map: &str,
+    spec: &CudaArtifactSpec,
+    needs_ptx65: bool,
+    out_file: &Path,
+) -> Result<(), NvccBuildError> {
+    let clang_arch = clang_ptx_arch_flag(spec.arch);
+    let mut cmd = Command::new(clang);
+    cmd.current_dir(cuda_dir)
+        .arg("-x")
+        .arg("cuda")
+        .arg("--cuda-device-only")
+        .arg(format!("--cuda-gpu-arch={clang_arch}"))
+        .arg("--cuda-path=/nonexistent")
+        .arg("-S")
+        .arg("-O3")
+        .arg("-std=c++17")
+        .arg("-nocudalib")
+        .arg("-nocudainc")
+        .arg(debug_prefix_map)
+        .arg(file_prefix_map)
+        .arg("-I")
+        .arg(shim_inc_dir)
+        .arg("-I")
+        .arg(".");
+    if needs_ptx65 {
+        // `ldmatrix.m8n8.x4.trans.b16` and `mma.m8n8k16.s8` require PTX ISA 6.5 (CUDA 10.2+).
+        cmd.args(["-Xclang", "-target-feature", "-Xclang", "+ptx65"]);
+    }
+    for def in spec.extra_defines {
+        cmd.arg(def);
+    }
+    cmd.arg("-o").arg(out_file).arg(spec.source_file);
+
+    let output = cmd.output().map_err(|source| NvccBuildError::Io {
+        path: clang.to_path_buf(),
+        source,
+    })?;
+    if !output.status.success() {
+        return Err(NvccBuildError::CompileFailed {
+            compiler: "clang++".to_string(),
+            source_file: spec.source_file.to_string(),
+            arch: spec.arch.to_string(),
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Compiles the offline CUDA build matrix via `nvcc` (or PTX-only via `clang++` NVPTX when
@@ -736,38 +916,6 @@ pub fn build_cuda_bundle(
         });
     }
 
-    let (nvcc_compiler, clang_compiler, compiler_version, build_id) = if opts.clang_ptx {
-        let clang = find_clang()?;
-        let ver = query_clang_version(&clang)?;
-        let ver_hash = hex::encode(Sha256::digest(ver.as_bytes()));
-        let bid = format!("cuda-clang-ptx-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
-        (None, Some(clang), ver, bid)
-    } else {
-        let nvcc = find_nvcc()?;
-        let nvcc_ver = query_nvcc_version(&nvcc)?;
-        // Prefer compiling PTX entries with `clang++` NVPTX when available so `.prlkb` bundles
-        // carry exact SM CUBINs from `nvcc` alongside driver-portable PTX (`.version 6.3/7.0/7.8/8.7`)
-        // instead of `nvcc 13.5+` `.version 9.5` PTX that older CUDA drivers reject at JIT time.
-        let has_ptx_entries = matrix.iter().any(|s| s.format == CudaOutputFormat::PtxText);
-        if has_ptx_entries {
-            if let Ok(clang) = find_clang() {
-                let clang_ver = query_clang_version(&clang)?;
-                let combined_ver = format!("{nvcc_ver} + {clang_ver} (hybrid PTX)");
-                let ver_hash = hex::encode(Sha256::digest(combined_ver.as_bytes()));
-                let bid = format!("cuda-hybrid-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
-                (Some(nvcc), Some(clang), combined_ver, bid)
-            } else {
-                let ver_hash = hex::encode(Sha256::digest(nvcc_ver.as_bytes()));
-                let bid = format!("cuda-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
-                (Some(nvcc), None, nvcc_ver, bid)
-            }
-        } else {
-            let ver_hash = hex::encode(Sha256::digest(nvcc_ver.as_bytes()));
-            let bid = format!("cuda-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
-            (Some(nvcc), None, nvcc_ver, bid)
-        }
-    };
-
     let target_base = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .map(|p| if p.is_absolute() { p } else { workspace_root.join(p) })
@@ -777,6 +925,61 @@ pub fn build_cuda_bundle(
         path: scratch_dir.clone(),
         source,
     })?;
+
+    let (nvcc_compiler, nvcc_ver, mut clang_compiler, clang_ver) = if opts.clang_ptx {
+        let clang = find_clang()?;
+        let ver = query_clang_version(&clang)?;
+        (None, None, Some(clang), Some(ver))
+    } else {
+        let nvcc = find_nvcc()?;
+        let nvcc_ver = query_nvcc_version(&nvcc)?;
+        // Prefer compiling PTX entries with `clang++` NVPTX when available (and not disabled via
+        // `--no-clang-ptx` or `TOMINER_CLANG=none`) so `.prlkb` bundles carry exact SM CUBINs from
+        // `nvcc` alongside driver-portable PTX (`.version 6.3/7.0/7.8/8.7`) instead of `nvcc 13.5+`
+        // `.version 9.5` PTX that older CUDA drivers reject at JIT time.
+        let has_ptx_entries = matrix.iter().any(|s| s.format == CudaOutputFormat::PtxText);
+        if has_ptx_entries && !opts.no_clang_ptx {
+            if let Ok(clang) = find_clang() {
+                let ver = query_clang_version(&clang)?;
+                (Some(nvcc), Some(nvcc_ver), Some(clang), Some(ver))
+            } else {
+                (Some(nvcc), Some(nvcc_ver), None, None)
+            }
+        } else {
+            (Some(nvcc), Some(nvcc_ver), None, None)
+        }
+    };
+
+    // In hybrid mode (`nvcc` + `clang++`), probe each unique PTX target architecture upfront so
+    // an older bundled `clang++` (e.g. Visual Studio 2022's LLVM 19.x lacking `sm_120a`) cleanly
+    // falls back to `nvcc` for unsupported targets instead of failing the build.
+    let mut clang_supported_ptx: BTreeSet<(&'static str, bool)> = BTreeSet::new();
+    if let (Some(_), Some(clang)) = (&nvcc_compiler, &clang_compiler) {
+        let unique_ptx_keys: BTreeSet<(&'static str, bool)> = matrix
+            .iter()
+            .filter(|s| s.format == CudaOutputFormat::PtxText)
+            .map(|s| (s.arch, s.arch == "compute_75" && s.profile == "compact128"))
+            .collect();
+        let ver_label = clang_ver.as_deref().unwrap_or("clang++");
+        for (arch, needs_ptx65) in unique_ptx_keys {
+            match probe_clang_ptx_target(clang, arch, needs_ptx65, &scratch_dir) {
+                Ok(()) => {
+                    clang_supported_ptx.insert((arch, needs_ptx65));
+                }
+                Err(err_line) => {
+                    eprintln!(
+                        "warning: clang++ ({ver_label}) does not support CUDA PTX target '{arch}' ({err_line}); falling back to nvcc for '{arch}'"
+                    );
+                }
+            }
+        }
+        if clang_supported_ptx.is_empty() {
+            eprintln!(
+                "warning: clang++ ({ver_label}) did not qualify for any PTX target; compiling all CUDA PTX entries with nvcc"
+            );
+            clang_compiler = None;
+        }
+    }
 
     let shim_inc_dir = scratch_dir.join("clang-shim");
     if clang_compiler.is_some() {
@@ -795,67 +998,45 @@ pub fn build_cuda_bundle(
 
     let debug_prefix_map = format!("-fdebug-prefix-map={}=.", workspace_root.display());
     let file_prefix_map = format!("-ffile-prefix-map={}=.", workspace_root.display());
+    let mut clang_ptx_compiled: usize = 0;
     let mut inputs = Vec::with_capacity(matrix.len());
     for spec in &matrix {
         let out_file = scratch_dir.join(format!("{}.{}", spec.artifact_id, spec.format.file_ext()));
+        let needs_ptx65 = spec.arch == "compute_75" && spec.profile == "compact128";
+        let use_clang_for_spec = spec.format == CudaOutputFormat::PtxText
+            && clang_compiler.is_some()
+            && (opts.clang_ptx || clang_supported_ptx.contains(&(spec.arch, needs_ptx65)));
 
-        let use_clang_for_spec = spec.format == CudaOutputFormat::PtxText && clang_compiler.is_some();
-        let compiler = if use_clang_for_spec {
-            clang_compiler.as_ref().expect("checked above")
-        } else {
-            nvcc_compiler.as_ref().expect("nvcc required for cubin")
-        };
-
-        let mut cmd = Command::new(compiler);
-        cmd.current_dir(&cuda_dir);
         if use_clang_for_spec {
-            let clang_arch = clang_ptx_arch_flag(spec.arch);
-            cmd.arg("-x")
-                .arg("cuda")
-                .arg("--cuda-device-only")
-                .arg(format!("--cuda-gpu-arch={clang_arch}"))
-                .arg("--cuda-path=/nonexistent")
-                .arg("-S")
-                .arg("-O3")
-                .arg("-std=c++17")
-                .arg("-nocudalib")
-                .arg("-nocudainc")
-                .arg(&debug_prefix_map)
-                .arg(&file_prefix_map)
-                .arg("-I")
-                .arg(&shim_inc_dir)
-                .arg("-I")
-                .arg(".");
-            if spec.arch == "compute_75" && spec.profile == "compact128" {
-                // `ldmatrix.m8n8.x4.trans.b16` and `mma.m8n8k16.s8` require PTX ISA 6.5 (CUDA 10.2+).
-                cmd.args(["-Xclang", "-target-feature", "-Xclang", "+ptx65"]);
+            let clang = clang_compiler.as_ref().expect("checked above");
+            match run_clang_ptx_compile(
+                clang,
+                &cuda_dir,
+                &shim_inc_dir,
+                &debug_prefix_map,
+                &file_prefix_map,
+                spec,
+                needs_ptx65,
+                &out_file,
+            ) {
+                Ok(()) => {
+                    clang_ptx_compiled += 1;
+                }
+                Err(NvccBuildError::CompileFailed { stderr, .. }) if nvcc_compiler.is_some() => {
+                    eprintln!(
+                        "warning: clang++ failed compiling '{}' for '{}' ({}); falling back to nvcc",
+                        spec.source_file,
+                        spec.arch,
+                        first_diagnostic_line(&stderr)
+                    );
+                    let nvcc = nvcc_compiler.as_ref().expect("checked above");
+                    run_nvcc_compile(nvcc, &cuda_dir, spec, &out_file)?;
+                }
+                Err(err) => return Err(err),
             }
         } else {
-            cmd.arg(spec.format.nvcc_flag())
-                .arg(format!("-arch={}", spec.arch))
-                .arg("-O3")
-                .arg("-std=c++17")
-                .arg("-I")
-                .arg(".");
-        }
-
-        for def in spec.extra_defines {
-            cmd.arg(def);
-        }
-
-        cmd.arg("-o").arg(&out_file).arg(spec.source_file);
-
-        let output = cmd.output().map_err(|source| NvccBuildError::Io {
-            path: compiler.clone(),
-            source,
-        })?;
-        if !output.status.success() {
-            return Err(NvccBuildError::CompileFailed {
-                source_file: spec.source_file.to_string(),
-                arch: spec.arch.to_string(),
-                code: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            });
+            let nvcc = nvcc_compiler.as_ref().expect("nvcc required for cubin");
+            run_nvcc_compile(nvcc, &cuda_dir, spec, &out_file)?;
         }
 
         let raw_payload = fs::read(&out_file).map_err(|source| NvccBuildError::Io {
@@ -917,6 +1098,26 @@ pub fn build_cuda_bundle(
     if !opts.keep_intermediates {
         let _ = fs::remove_dir_all(&scratch_dir);
     }
+
+    let (compiler_version, build_id) = if opts.clang_ptx {
+        let ver = clang_ver.expect("clang_ver set for clang_ptx");
+        let ver_hash = hex::encode(Sha256::digest(ver.as_bytes()));
+        let bid = format!("cuda-clang-ptx-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+        (ver, bid)
+    } else {
+        let nvcc_v = nvcc_ver.expect("nvcc_ver set for nvcc build");
+        if clang_ptx_compiled > 0 {
+            let clang_v = clang_ver.expect("clang_ver set when clang compiled PTX");
+            let combined_ver = format!("{nvcc_v} + {clang_v} (hybrid PTX)");
+            let ver_hash = hex::encode(Sha256::digest(combined_ver.as_bytes()));
+            let bid = format!("cuda-hybrid-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+            (combined_ver, bid)
+        } else {
+            let ver_hash = hex::encode(Sha256::digest(nvcc_v.as_bytes()));
+            let bid = format!("cuda-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
+            (nvcc_v, bid)
+        }
+    };
 
     let bundle_bytes = build_prlkb(&build_id, inputs, true)?;
     let verified = verify_prlkb(&bundle_bytes)?;
@@ -1051,6 +1252,7 @@ mod tests {
                 keep_intermediates: false,
                 dry_run: true,
                 clang_ptx: false,
+                no_clang_ptx: false,
             },
         )
         .unwrap();
@@ -1067,5 +1269,53 @@ mod tests {
         let text = std::str::from_utf8(&normalized[..normalized.len() - 1]).unwrap();
         let syms = extract_ptx_entry_symbols(text);
         assert!(syms.contains("prl_gemm_ptx_tile"));
+    }
+
+    #[test]
+    fn clang_env_parser_supports_explicit_disable_and_overrides() {
+        assert_eq!(parse_clang_env(None), ClangEnvChoice::AutoPath);
+        for disabled in ["", "   ", "none", "NONE", "off", "0", "false", "disable", "disabled"] {
+            assert_eq!(
+                parse_clang_env(Some(disabled)),
+                ClangEnvChoice::Disabled,
+                "expected Disabled for {disabled:?}"
+            );
+        }
+        assert_eq!(
+            parse_clang_env(Some("  /opt/llvm/bin/clang++  ")),
+            ClangEnvChoice::Explicit(PathBuf::from("/opt/llvm/bin/clang++"))
+        );
+    }
+
+    #[test]
+    fn clang_ptx_arch_probe_handles_supported_and_unsupported_targets() {
+        let Ok(clang) = find_clang() else {
+            // Skip live probe when clang++ is not installed on the test host.
+            return;
+        };
+        let scratch = std::env::temp_dir().join(format!(
+            "tominer-xtask-clang-probe-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&scratch).unwrap();
+
+        // Supported target must probe cleanly if host clang has NVPTX enabled.
+        let ok_res = probe_clang_ptx_target(&clang, "compute_80", false, &scratch);
+        // Bogus architecture must fail cleanly with a diagnostic line and leave no stray files.
+        let bad_res = probe_clang_ptx_target(&clang, "compute_999a", false, &scratch);
+        assert!(bad_res.is_err(), "bogus architecture must fail clang probe");
+        assert!(
+            !bad_res.unwrap_err().is_empty(),
+            "failed clang probe must surface a diagnostic reason"
+        );
+        assert!(!scratch.join("_tominer_clang_probe.cu").exists());
+        assert!(!scratch.join("_tominer_clang_probe.ptx").exists());
+
+        // If clang succeeded on compute_80, also verify compute_75 +ptx65 probes cleanly.
+        if ok_res.is_ok() {
+            assert!(probe_clang_ptx_target(&clang, "compute_75", true, &scratch).is_ok());
+        }
+
+        let _ = fs::remove_dir_all(&scratch);
     }
 }

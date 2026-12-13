@@ -8,8 +8,9 @@ pub mod session;
 pub mod share_writer;
 
 pub use codec::{
-    decode_plain_proof, encode_plain_proof, BoundedLineReader, CodecError, DEFAULT_AGENT,
-    MAX_CONSECUTIVE_JSON_ERRORS, MAX_INBOUND_LINE_BYTES, MAX_SUBMIT_BYTES,
+    decode_plain_proof, encode_plain_proof, parse_authorize_v2_response_with_default,
+    BoundedLineReader, CodecError, DEFAULT_AGENT, MAX_CONSECUTIVE_JSON_ERRORS,
+    MAX_INBOUND_LINE_BYTES, MAX_SUBMIT_BYTES,
 };
 pub use failover::{
     compute_jittered_backoff, PoolManager, PoolManagerConfig, PoolManagerError, PoolManagerHandle,
@@ -17,9 +18,10 @@ pub use failover::{
 };
 pub use net::{Connector, ConnectorConfig, DohClient, DohConfig, DohEndpoint, NetError, NetStream};
 pub use session::{
-    authorize_stream, leading_zero_bits, run_authorized_session, run_session, AuthorizedStream,
-    ChallengeDispatchMsg, ChallengeSolver, ChannelChallengeSolver, CpuBlake3ChallengeSolver,
-    SessionConfig, SessionContext, SessionExitReason, SessionOutcome,
+    authorize_stream, infer_required_encoding_from_reject, leading_zero_bits,
+    run_authorized_session, run_session, AuthorizedStream, ChallengeDispatchMsg, ChallengeSolver,
+    ChannelChallengeSolver, CpuBlake3ChallengeSolver, SessionConfig, SessionContext,
+    SessionExitReason, SessionOutcome,
 };
 pub use share_writer::{
     spawn_share_writer, spawn_share_writer_with_outcomes, ShareOutcome, ShareOutcomeEvent,

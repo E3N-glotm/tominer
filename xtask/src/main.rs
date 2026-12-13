@@ -125,6 +125,10 @@ enum Commands {
         /// Compile NVIDIA PTX fallback entries via `clang++` NVPTX backend (no `nvcc` required).
         #[arg(long)]
         clang_ptx: bool,
+        /// Disable automatic hybrid `clang++` PTX compilation and compile all CUDA CUBIN/PTX
+        /// artifacts solely with `nvcc` (equivalent to `TOMINER_CLANG=none`).
+        #[arg(long, conflicts_with = "clang_ptx")]
+        no_clang_ptx: bool,
         /// Emit machine-readable JSON summary to stdout.
         #[arg(long)]
         json: bool,
@@ -256,6 +260,7 @@ fn main() {
             keep_intermediates,
             dry_run,
             clang_ptx,
+            no_clang_ptx,
             json,
         } => run_build_kernels(
             vendor,
@@ -265,6 +270,7 @@ fn main() {
             keep_intermediates,
             dry_run,
             clang_ptx,
+            no_clang_ptx,
             json,
         ),
         Commands::Bundle {
@@ -278,7 +284,9 @@ fn main() {
             if let Some(path) = verify {
                 run_verify_bundle(&path, json)
             } else {
-                run_build_kernels(vendor, targets, all_amd, output, false, false, false, json)
+                run_build_kernels(
+                    vendor, targets, all_amd, output, false, false, false, false, json,
+                )
             }
         }
         Commands::BuildRelease {
@@ -341,6 +349,7 @@ fn run_build_kernels(
     keep_intermediates: bool,
     dry_run: bool,
     clang_ptx: bool,
+    no_clang_ptx: bool,
     json_output: bool,
 ) -> Result<(), XtaskError> {
     let root = find_workspace_root()?;
@@ -348,12 +357,28 @@ fn run_build_kernels(
         KernelVendor::Amd => {
             run_build_amd(&root, targets.as_deref(), all_amd, output, keep_intermediates, json_output)
         }
-        KernelVendor::Cuda => {
-            run_build_cuda(&root, targets, output, keep_intermediates, dry_run, clang_ptx, json_output)
-        }
+        KernelVendor::Cuda => run_build_cuda(
+            &root,
+            targets,
+            output,
+            keep_intermediates,
+            dry_run,
+            clang_ptx,
+            no_clang_ptx,
+            json_output,
+        ),
         KernelVendor::All => {
             run_build_amd(&root, None, all_amd, None, keep_intermediates, json_output)?;
-            run_build_cuda(&root, None, None, keep_intermediates, dry_run, clang_ptx, json_output)?;
+            run_build_cuda(
+                &root,
+                None,
+                None,
+                keep_intermediates,
+                dry_run,
+                clang_ptx,
+                no_clang_ptx,
+                json_output,
+            )?;
             Ok(())
         }
     }
@@ -406,6 +431,7 @@ fn run_build_amd(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_build_cuda(
     root: &Path,
     targets: Option<Vec<String>>,
@@ -413,6 +439,7 @@ fn run_build_cuda(
     keep_intermediates: bool,
     dry_run: bool,
     clang_ptx: bool,
+    no_clang_ptx: bool,
     json_output: bool,
 ) -> Result<(), XtaskError> {
     let output_path = output.unwrap_or_else(|| root.join("target/prlkb/tominer-cuda.prlkb"));
@@ -422,6 +449,7 @@ fn run_build_cuda(
         keep_intermediates,
         dry_run,
         clang_ptx,
+        no_clang_ptx,
     };
     let report = build_cuda_bundle(root, &opts)?;
     if json_output {

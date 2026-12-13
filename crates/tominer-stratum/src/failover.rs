@@ -10,8 +10,10 @@ use rand::Rng;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tominer_core::config::ResolvedConfig;
-use tominer_core::protocol::{ActiveJob, PoolIdentity, PoolUri, VerifiedShare};
+use tominer_core::config::{PerPoolProofEncoding, ResolvedConfig};
+use tominer_core::protocol::{
+    ActiveJob, PoolIdentity, PoolUri, ProofEncoding, ProofEncodingPreference, VerifiedShare,
+};
 use tominer_core::share_lifecycle::{ShareCounters, UNACK_WARN_SECS};
 use tominer_core::types::PoolRuntimeSnapshot;
 use tracing::{debug, info, warn};
@@ -74,6 +76,7 @@ pub struct PoolManagerConfig {
     pub password: String,
     pub agent: String,
     pub legacy_auth: bool,
+    pub proof_encoding: PerPoolProofEncoding,
     pub job_timeout: Duration,
     pub keepalive: bool,
     pub keepalive_interval: Duration,
@@ -103,6 +106,7 @@ impl std::fmt::Debug for PoolManagerConfig {
             .field("password", &"[REDACTED]")
             .field("agent", &self.agent)
             .field("legacy_auth", &self.legacy_auth)
+            .field("proof_encoding", &self.proof_encoding)
             .field("job_timeout", &self.job_timeout)
             .field("dry_run", &self.dry_run)
             .field("connector", &self.connector)
@@ -119,6 +123,7 @@ impl PoolManagerConfig {
             password: cfg.password.clone(),
             agent: DEFAULT_AGENT.to_string(),
             legacy_auth: cfg.legacy_auth,
+            proof_encoding: cfg.proof_encoding.clone(),
             job_timeout: Duration::from_secs(cfg.job_timeout_secs),
             keepalive: cfg.keepalive,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
@@ -154,6 +159,7 @@ impl PoolManagerConfig {
             password: password.into(),
             agent: DEFAULT_AGENT.to_string(),
             legacy_auth: false,
+            proof_encoding: PerPoolProofEncoding::default(),
             job_timeout: DEFAULT_JOB_TIMEOUT,
             keepalive: false,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
@@ -176,12 +182,17 @@ impl PoolManagerConfig {
         }
     }
 
-    fn session_config(&self, preferred_dialect: Option<StratumDialect>) -> SessionConfig {
+    fn session_config(
+        &self,
+        pool_idx: usize,
+        preferred_dialect: Option<StratumDialect>,
+    ) -> SessionConfig {
         SessionConfig {
             identity: self.identity.clone(),
             password: self.password.clone(),
             agent: self.agent.clone(),
             legacy_auth: self.legacy_auth,
+            proof_encoding: self.proof_encoding.for_pool(pool_idx),
             preferred_dialect,
             job_timeout: self.job_timeout,
             keepalive: self.keepalive,
@@ -429,6 +440,7 @@ async fn run_pool_manager(
     let mut active_idx: usize = 0;
     let mut consecutive_failures: u32 = 0;
     let mut preferred_dialects: Vec<Option<StratumDialect>> = vec![None; pool_count];
+    let mut tried_auto_encodings: Vec<Vec<ProofEncoding>> = vec![Vec::new(); pool_count];
     let mut promoted_primary: Option<AuthorizedStream> = None;
     let mut backup_entered_at: Option<Instant> = None;
 
@@ -479,7 +491,7 @@ async fn run_pool_manager(
         } else {
             let pool_uri = &config.pools[active_idx];
             set_snapshot_pool(&ctx.runtime_snapshot, active_idx, pool_uri, false);
-            let sess_cfg = config.session_config(preferred_dialects[active_idx]);
+            let sess_cfg = config.session_config(active_idx, preferred_dialects[active_idx]);
 
             let connect_res = tokio::select! {
                 res = connect_and_authorize(&connector, pool_uri, &sess_cfg) => Some(res),
@@ -582,7 +594,7 @@ async fn run_pool_manager(
         };
 
         // 3. Run the active session while listening for switch/shutdown/schedule-off/main-pool-probe.
-        let sess_cfg = config.session_config(preferred_dialects[active_idx]);
+        let sess_cfg = config.session_config(active_idx, preferred_dialects[active_idx]);
         let session_started_at = Instant::now();
         let accepted_before = ctx
             .share_counters
@@ -663,7 +675,7 @@ async fn run_pool_manager(
                 _ = probe_sleep => {
                     let probe_connector = connector.clone();
                     let primary_uri = config.pools[0].clone();
-                    let primary_cfg = config.session_config(preferred_dialects[0]);
+                    let primary_cfg = config.session_config(0, preferred_dialects[0]);
                     debug!(pool = %primary_uri, "probing primary pool for --main-pool-reconnect");
                     probe_task = Some(tokio::spawn(async move {
                         connect_and_authorize(&probe_connector, &primary_uri, &primary_cfg).await
@@ -750,6 +762,24 @@ async fn run_pool_manager(
             }
             match out.reason {
                 SessionExitReason::Drained => continue,
+                SessionExitReason::ProofEncodingMismatch { current, suggested }
+                    if config.proof_encoding.for_pool(active_idx)
+                        == ProofEncodingPreference::Auto
+                        && !tried_auto_encodings[active_idx].contains(&suggested) =>
+                {
+                    if !tried_auto_encodings[active_idx].contains(&current) {
+                        tried_auto_encodings[active_idx].push(current);
+                    }
+                    tried_auto_encodings[active_idx].push(suggested);
+                    preferred_dialects[active_idx] = Some(StratumDialect::V2(suggested));
+                    info!(
+                        pool = %config.pools[active_idx],
+                        previous = %current,
+                        next = %suggested,
+                        "switched pool proof encoding after compression mismatch; reconnecting immediately"
+                    );
+                    continue;
+                }
                 SessionExitReason::MaxRejectsExceeded
                 | SessionExitReason::MaxDifficultyExceeded { .. } => {
                     warn!(

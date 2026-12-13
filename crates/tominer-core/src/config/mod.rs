@@ -16,7 +16,9 @@ use thiserror::Error;
 
 use crate::exit_codes::{EXIT_CLI_ERROR, EXIT_ERROR};
 use crate::hooks::validate_hook_path;
-use crate::protocol::{is_single_label_or_local_host, PoolIdentity, PoolUri};
+use crate::protocol::{
+    is_single_label_or_local_host, PoolIdentity, PoolUri, ProofEncodingPreference,
+};
 use crate::schedule::{GpuSchedule, TimezoneOffset};
 use crate::types::PciBusId;
 
@@ -144,6 +146,92 @@ impl<T> PerGpuSetting<T> {
         match self {
             Self::Scalar(v) => vec![v],
             Self::PerSlot(slots) => slots.iter().filter_map(|s| s.as_ref()).collect(),
+        }
+    }
+}
+
+/// Fallback Pearl Stratum `v2` `plain_proof` encoding preference across configured pools.
+///
+/// Accepts either a single value (`auto`, `raw`, `gzip`, `zstd`) applied to all pools,
+/// or a comma-separated list aligned to configured pool indices (`gzip,raw` or `gzip,`,
+/// where empty or out-of-range slots default to `auto`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PerPoolProofEncoding {
+    Scalar(ProofEncodingPreference),
+    PerPool(Vec<ProofEncodingPreference>),
+}
+
+impl Default for PerPoolProofEncoding {
+    fn default() -> Self {
+        Self::Scalar(ProofEncodingPreference::Auto)
+    }
+}
+
+impl PerPoolProofEncoding {
+    /// Parses a single preference or a comma-separated per-pool preference list.
+    pub fn parse(input: &str) -> Result<Self, ConfigError> {
+        let trimmed_all = input.trim();
+        if trimmed_all.is_empty() {
+            return Err(ConfigError::SyntaxOrRange {
+                field: "proof_encoding".to_string(),
+                detail: "empty value: expected auto, raw, gzip, or zstd".to_string(),
+            });
+        }
+        if !trimmed_all.contains(',') {
+            let pref =
+                trimmed_all
+                    .parse::<ProofEncodingPreference>()
+                    .map_err(|e| ConfigError::SyntaxOrRange {
+                        field: "proof_encoding".to_string(),
+                        detail: e.to_string(),
+                    })?;
+            return Ok(Self::Scalar(pref));
+        }
+
+        let mut slots = Vec::new();
+        for part in input.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                slots.push(ProofEncodingPreference::Auto);
+            } else {
+                let pref =
+                    trimmed
+                        .parse::<ProofEncodingPreference>()
+                        .map_err(|e| ConfigError::SyntaxOrRange {
+                            field: "proof_encoding".to_string(),
+                            detail: e.to_string(),
+                        })?;
+                slots.push(pref);
+            }
+        }
+        Ok(Self::PerPool(slots))
+    }
+
+    /// Resolves the fallback proof encoding preference for pool `index`.
+    pub fn for_pool(&self, index: usize) -> ProofEncodingPreference {
+        match self {
+            Self::Scalar(pref) => *pref,
+            Self::PerPool(slots) => slots
+                .get(index)
+                .copied()
+                .unwrap_or(ProofEncodingPreference::Auto),
+        }
+    }
+}
+
+impl fmt::Display for PerPoolProofEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Scalar(pref) => write!(f, "{pref}"),
+            Self::PerPool(slots) => {
+                for (i, pref) in slots.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{pref}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -904,6 +992,7 @@ pub struct ExtendedCliOverrides {
     pub no_reset_on_exit: Option<bool>,
     pub iter_profile: Option<bool>,
     pub force_mclock_810: Option<bool>,
+    pub proof_encoding: Option<String>,
 }
 
 /// Validated per-GPU override resolved from a `[[gpu]]` table in `config.toml`.
@@ -946,6 +1035,7 @@ pub struct ResolvedConfig {
     pub identity: PoolIdentity,
     pub password: String,
     pub legacy_auth: bool,
+    pub proof_encoding: PerPoolProofEncoding,
     pub job_timeout_secs: u64,
     pub keepalive: bool,
     pub send_stales: bool,
@@ -1032,6 +1122,7 @@ impl fmt::Debug for ResolvedConfig {
             .field("identity", &self.identity)
             .field("password", &"[REDACTED]")
             .field("legacy_auth", &self.legacy_auth)
+            .field("proof_encoding", &self.proof_encoding)
             .field("job_timeout_secs", &self.job_timeout_secs)
             .field("dns_over_https", &self.dns_over_https)
             .field("doh_urls", &self.doh_urls)
@@ -1229,6 +1320,18 @@ pub fn resolve_config_with_ext(
         false,
     );
     prov.set("legacy_auth", src);
+
+    let (proof_encoding_raw, src) = pick4(
+        ext.proof_encoding.clone(),
+        None,
+        toml_cfg.and_then(|t| t.pool.proof_encoding.clone()),
+        env.proof_encoding.clone(),
+    );
+    let proof_encoding = match proof_encoding_raw {
+        Some(raw) => PerPoolProofEncoding::parse(&raw)?,
+        None => PerPoolProofEncoding::default(),
+    };
+    prov.set("proof_encoding", src);
 
     let (job_timeout_secs, src) = pick4_default(
         cli.job_timeout_secs,
@@ -2155,6 +2258,7 @@ pub fn resolve_config_with_ext(
         identity,
         password,
         legacy_auth,
+        proof_encoding,
         job_timeout_secs,
         keepalive,
         send_stales,
@@ -2905,6 +3009,61 @@ mod tests {
             assert!(!dbg.contains("env-proxy-pass-secret"), "{label}: {dbg}");
             assert!(!dbg.contains("env-api-key-secret"), "{label}: {dbg}");
             assert!(dbg.contains("[REDACTED]"), "{label}: {dbg}");
+        }
+    }
+
+    #[test]
+    fn proof_encoding_preference_parses_single_per_pool_precedence_and_errors() {
+        // Default is `auto` across all pools.
+        let cli = base_cli();
+        let resolved = resolve_config(&cli, None, None, &EnvConfig::default()).unwrap();
+        assert_eq!(resolved.proof_encoding, PerPoolProofEncoding::default());
+        assert_eq!(resolved.proof_encoding.for_pool(0), ProofEncodingPreference::Auto);
+        assert_eq!(resolved.proof_encoding.for_pool(3), ProofEncodingPreference::Auto);
+        assert_eq!(resolved.provenance.get("proof_encoding"), Some(ConfigSource::Default));
+
+        // Env layer (`TOMINER_PROOF_ENCODING`) applies when TOML/CLI unset.
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("TOMINER_PROOF_ENCODING".into(), "gzip".into());
+        let env = EnvConfig::from_env_map(&vars).unwrap();
+        let r_env = resolve_config(&cli, None, None, &env).unwrap();
+        assert_eq!(r_env.proof_encoding.for_pool(0), ProofEncodingPreference::Gzip);
+        assert_eq!(r_env.proof_encoding.for_pool(1), ProofEncodingPreference::Gzip);
+        assert_eq!(r_env.provenance.get("proof_encoding"), Some(ConfigSource::Env));
+
+        // TOML `[pool] proof_encoding` overrides env and supports comma-separated per-pool slots.
+        let toml_cfg = TomlConfig {
+            schema_version: TOML_SCHEMA_VERSION,
+            pool: TomlPoolConfig {
+                proof_encoding: Some("gzip,raw,".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r_toml = resolve_config(&cli, None, Some(&toml_cfg), &env).unwrap();
+        assert_eq!(r_toml.proof_encoding.for_pool(0), ProofEncodingPreference::Gzip);
+        assert_eq!(r_toml.proof_encoding.for_pool(1), ProofEncodingPreference::Raw);
+        assert_eq!(r_toml.proof_encoding.for_pool(2), ProofEncodingPreference::Auto);
+        assert_eq!(r_toml.proof_encoding.for_pool(9), ProofEncodingPreference::Auto);
+        assert_eq!(r_toml.proof_encoding.to_string(), "gzip,raw,auto");
+        assert_eq!(
+            r_toml.provenance.get("proof_encoding"),
+            Some(ConfigSource::ConfigToml)
+        );
+
+        // CLI `--proof-encoding` overrides TOML & env.
+        let ext = ExtendedCliOverrides {
+            proof_encoding: Some("zstd".into()),
+            ..Default::default()
+        };
+        let r_cli = resolve_config_with_ext(&cli, Some(&ext), None, Some(&toml_cfg), &env).unwrap();
+        assert_eq!(r_cli.proof_encoding.for_pool(0), ProofEncodingPreference::Zstd);
+        assert_eq!(r_cli.provenance.get("proof_encoding"), Some(ConfigSource::Cli));
+
+        // Invalid values fail fast with exit code 2 (Tier 1 syntax error).
+        for bad in ["", "   ", "brotli", "gzip,lz4"] {
+            let err = PerPoolProofEncoding::parse(bad).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_CLI_ERROR, "bad input: {bad:?}");
         }
     }
 }

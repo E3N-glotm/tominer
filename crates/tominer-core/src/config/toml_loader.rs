@@ -42,6 +42,7 @@ pub struct TomlPoolConfig {
     pub worker: Option<String>,
     pub password: Option<String>,
     pub legacy_auth: Option<bool>,
+    pub proof_encoding: Option<String>,
     pub job_timeout_secs: Option<u64>,
     pub keepalive: Option<bool>,
     pub send_stales: Option<bool>,
@@ -62,6 +63,7 @@ impl fmt::Debug for TomlPoolConfig {
             .field("worker", &self.worker)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("legacy_auth", &self.legacy_auth)
+            .field("proof_encoding", &self.proof_encoding)
             .field("job_timeout_secs", &self.job_timeout_secs)
             .field("keepalive", &self.keepalive)
             .field("send_stales", &self.send_stales)
@@ -270,6 +272,9 @@ user = {wallet}
 worker = {worker_name}
 password = "x"
 legacy_auth = false
+# Fallback V2 plain_proof encoding when pool omits "encoding": "auto", "raw", "gzip", "zstd"
+# (or comma-separated per pool, e.g. "gzip,auto")
+proof_encoding = "auto"
 job_timeout_secs = 180
 keepalive = false
 send_stales = false

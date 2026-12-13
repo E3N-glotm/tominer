@@ -72,8 +72,13 @@ pub enum ProtocolError {
     #[error("invalid Pearl mining params: {reason}")]
     InvalidMiningParams { reason: String },
 
-    #[error("invalid proof encoding '{input}': expected 'zstd' or 'gzip'")]
+    #[error("invalid proof encoding '{input}': expected 'raw', 'zstd', or 'gzip'")]
     InvalidProofEncoding { input: String },
+
+    #[error(
+        "invalid proof encoding preference '{input}': expected 'auto', 'raw', 'gzip', or 'zstd'"
+    )]
+    InvalidProofEncodingPreference { input: String },
 
     #[error("invalid PlainProof structure: {reason}")]
     InvalidProofStructure { reason: String },
@@ -908,6 +913,60 @@ impl FromStr for ProofEncoding {
             "zstd" => Ok(Self::Zstd),
             "gzip" => Ok(Self::Gzip),
             _ => Err(ProtocolError::InvalidProofEncoding {
+                input: s.to_string(),
+            }),
+        }
+    }
+}
+
+/// Operator fallback preference for Pearl Stratum `v2` `"plain_proof"` encoding when a pool's
+/// `mining.authorize` response omits an explicit `"encoding"` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofEncodingPreference {
+    /// Default: start with raw uncompressed proofs when the pool omits `"encoding"`, and
+    /// automatically switch to `gzip`/`zstd` if the pool rejects a share citing a compression
+    /// mismatch (e.g. HeroMiners' `plain_proof gunzip failed: Z_DATA_ERROR`).
+    #[default]
+    Auto,
+    Raw,
+    Zstd,
+    Gzip,
+}
+
+impl ProofEncodingPreference {
+    /// Returns the explicit [`ProofEncoding`] if this preference is not [`Self::Auto`].
+    pub const fn explicit_encoding(self) -> Option<ProofEncoding> {
+        match self {
+            Self::Auto => None,
+            Self::Raw => Some(ProofEncoding::Raw),
+            Self::Zstd => Some(ProofEncoding::Zstd),
+            Self::Gzip => Some(ProofEncoding::Gzip),
+        }
+    }
+}
+
+impl fmt::Display for ProofEncodingPreference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Raw => f.write_str("raw"),
+            Self::Zstd => f.write_str("zstd"),
+            Self::Gzip => f.write_str("gzip"),
+        }
+    }
+}
+
+impl FromStr for ProofEncodingPreference {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "raw" | "none" | "plain" => Ok(Self::Raw),
+            "zstd" => Ok(Self::Zstd),
+            "gzip" => Ok(Self::Gzip),
+            _ => Err(ProtocolError::InvalidProofEncodingPreference {
                 input: s.to_string(),
             }),
         }
