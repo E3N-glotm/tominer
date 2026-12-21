@@ -3,6 +3,7 @@
 
 mod broker;
 mod cli;
+mod fp8;
 mod gpu_pipeline;
 mod gpu_runtime;
 mod hotkeys;
@@ -68,6 +69,7 @@ fn run() -> i32 {
 
     if let Some(subcmd) = cli.command {
         return match subcmd {
+            Commands::Fp8(args) => fp8::run(args),
             Commands::InitConfig(args) => init_config::run_init_config(&args),
             Commands::Tune(args) => tune::run_tune(&args),
             Commands::SelfTest(args) => self_test::run_self_test(&args),

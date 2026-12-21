@@ -1,3 +1,7 @@
+> **Experimental Pearl V4 FP8 support** on this fork is opt-in via `tominer fp8`.
+> Read [the setup, driver requirements and validation limits](fp8/README.md) first.
+> The regular Stratum path remains V2/V3. The performance table below is for the upstream algorithm.
+
 <p align="center">
   <img src="assets/tominer-logo.jpg" width="240" alt="tominer logo" />
 </p>

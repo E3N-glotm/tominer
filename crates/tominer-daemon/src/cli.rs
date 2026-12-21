@@ -37,6 +37,9 @@ pub struct Cli {
 /// Top-level `tominer` subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Commands {
+    /// Opt-in Pearl V4 FP8 via the local Pearl Gateway. Defaults to an offline check.
+    Fp8(crate::fp8::Args),
+
     /// Generate a commented, validated `config.toml` non-interactively (zero stdin prompts).
     InitConfig(InitConfigArgs),
 
