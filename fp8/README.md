@@ -42,10 +42,10 @@ bash fp8/cuda128/build.sh
 - CUDA 13.x 的次版本兼容下限是 **580**，590/595 分支分别对应 CUDA 13.1/13.2。因此驱动 570.86.10 **不能**跑上游 cu13 环境；H200 的 595.71.05 可以。
 - `worker.py` 已经按 `torch.cuda.get_device_capability()` 在 SM90 与 SM120 之间分派，`prepare.sh` 已经有 `cu13` 与 `cu128` 两套互不干扰的环境。也就是说“一份工程、两个环境、两台机器”已经是当前工程的形态，缺的是 cu128 那一侧的可用性证明。
 - 上游固定提交的 `pearl-gemm` 依赖被钉在 CUDA 13：`nvidia-cutlass-dsl[cu13]>=4.6.0`、`cuda-python>=13.0,<13.1`，`uv.lock` 里是 `torch==2.13.0+cu130`。`prepare.sh cu128` 用 `torch==2.10.0+cu128`、`cuda-python>=12.8,<13`、`nvidia-cutlass-dsl==4.6.2` 覆盖后，`nvidia-cutlass-dsl-libs-cu12==4.6.2` 这条 cu12 分支确实存在（其依赖为 `cuda-python>=12.8`、`nvidia-cuda-nvdisasm<14,>=13.3`），所以 cu128 覆盖并不是拼不出依赖，而是**从未验证过它 JIT 出来的 SM120 内核与 cu13 版逐位一致**。
-- 参考检出（`E:\program\Python\tominer-fp8-reference-1406165c`，提交 `1406165`）显示上游已经有 SM120 专用内核：`mixed_gemm/_kernel_sm120.py`、`noisy_quant/_kernel_sm120.py`，且 `mixed_gemm/_host.py` 的 `_SUPPORTED_ARCHS = (SM90, SM100, SM120)`、SM120 的抽签族为 4 行，与 `worker.py` 的 4 × 128 一致。本工作区固定的 `e43a8ff`（PR 598）不在本地 Git 对象里，**尚未确认该提交同样包含这些 SM120 内核**，这是当前判断的最大不确定项。
+- 已直接拉取本工作区固定的 `e43a8ff` 并核对对象树：该提交**本身就含** SM120 专用 CuTe 内核 `mixed_gemm/_kernel_sm120.py` 与 `noisy_quant/_kernel_sm120.py`，且 `mixed_gemm/_host.py` 的 `_SUPPORTED_ARCHS = (SM90, SM100, SM120)`、SM120 抽签族为 4 行、默认配置 `tile_m=128, tile_n=128, cluster 1x1`，与 `worker.py` 的 4 × 128 一致。也就是说 5090 的原生 FP8 内核不需要我们重写，缺的只是 cu12 侧依赖链能否 JIT 出这些内核。
 - `fp8/cuda128/lottery_fold.cu` 这条自研 CUDA C++ 路线与上面的 CuTe DSL 路线是**两条并行方案**，它只覆盖 7 个环节里的抽签折叠一个，未接入 `worker.py`，且开发机没有 `nvcc`，至今没有编译过。
 
-因此剩余工作按优先级是：①确认 `e43a8ff` 是否含 SM120 CuTe 内核；②在 5090 机器上装 `cu128` 环境，做导入、首次 JIT、以及 cu128 与 cu13 两侧命中与证明字节的一致性对照；③H200 侧只做一次离线自检（`--self-test --gpu N`）；④两步都通过后才谈得上替换生产矿机。在此之前，本分支的实测状态仍是：CPU 测试通过，GPU 实测 0 次。
+因此剩余工作按优先级是：①在 5090 机器上装 `cu128` 环境，验证导入、首次 JIT，并把 cu128 与 cu13 两侧的命中与证明字节做一致性对照；②H200 侧只做一次离线自检（`--self-test --gpu N`）；③两步都通过后才谈得上替换生产矿机。在此之前，本分支的实测状态仍是：CPU 测试通过，GPU 实测 0 次。
 
 ## 验证
 
