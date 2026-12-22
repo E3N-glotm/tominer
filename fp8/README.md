@@ -20,6 +20,18 @@ bash fp8/prepare.sh cu13 "$HOME/pearl-v4-cu13"
 
 安装脚本不改系统驱动。依赖安装、模块导入和成功生成有效证明是三个独立的检查步骤。机器上没有指定虚拟环境时，传入 `--python` 选择解释器。Pearl 主分支的 FP8 grinding 与 jackpot 改动见 [PR 578](https://github.com/pearl-research-labs/pearl/pull/578)；本次核对过上述固定提交与主分支的 `batch_proof.rs`、`unpredictability.rs`、`jackpot_policy.rs` 和 `embedded_cache.rs`，对应文件的 Git blob SHA 一致。这不等于主网已启用 FP8。
 
+### CUDA 12.8 原生内核移植状态
+
+`fp8/cuda128/lottery_fold.cu` 是独立的 SM120 抽签消息折叠内核。输入必须是当前 V4 协议 4 × 128 区域在 **peel/unscale 之前** 的 FP32 累加器；输出每块 16 个小端 u32 字，供 keyed BLAKE3 与门槛比较。对应的 `fp8/cuda128_lottery.py` 提供 CPU 对照、PyTorch CUDA 张量封装和 CPU 端命中筛选。这份代码尚未接入 `worker.py` 的稠密挖矿流程。
+
+在有 CUDA 12.8 nvcc 的 Linux 构建机上，可仅编译内核文件；此命令不运行 GPU：
+
+```bash
+bash fp8/cuda128/build.sh
+```
+
+开发机缺少 nvcc，目前只有官方 Rust 固定向量对应的 CPU 测试通过，CUDA 源码尚未编译。驱动 570 的完整可用路径仍需移植前量化、承诺哈希、噪声因子、FP8 量化与去噪、带原始累加器抽签和 BF16 peel 的混合 GEMM；当前 `prepare.sh cu128` 覆盖依赖版本不能替代这些原生内核。尤其不能把旧版 BPM 的 V4 16 × 32 FP8 实验核直接当成此 4 × 128 流程。上述各环节完成后还要在用户单独允许时做实卡位级对照与完整证明验证。H200 继续使用同一工程中的上游 SM90 路线，本次没有实卡验证。
+
 ## 验证
 
 以下检查仅使用 CPU，无需 CUDA、钱包或矿池。默认命令使用 Python 标准库检查合成任务。单元测试用内存字节流和模拟内核检查收发顺序及两种架构分派。
