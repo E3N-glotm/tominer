@@ -4,7 +4,7 @@
 
 ## 依赖与构建
 
-Rust 二进制在编译时内嵌 Python 工作程序。运行计算时使用 [Pearl 参考实现](https://github.com/pearl-research-labs/pearl/tree/1406165cbf74f7d90d9fbfb11ee77ebdb4968942) 的 `pearl_gemm`、`miner_base` 和 `pearl_mining`。内核来自仍在开发的 [PR 311](https://github.com/pearl-research-labs/pearl/pull/311)，依赖已固定到具体提交。修改 Python 工作程序后需重新编译 Tominer。
+Rust 二进制在编译时内嵌 Python 工作程序。运行计算时使用 [Pearl 参考实现](https://github.com/pearl-research-labs/pearl/tree/e43a8ff42a2d87c1f97eb5a18dc78b4d483e00d2) 的 `pearl_gemm`、`miner_base` 和 `pearl_mining`。内核来自仍在开发的 [PR 311](https://github.com/pearl-research-labs/pearl/pull/311)、[PR 581](https://github.com/pearl-research-labs/pearl/pull/581) 和 [PR 598](https://github.com/pearl-research-labs/pearl/pull/598)，依赖已固定到 PR 598 的具体提交。此提交包含 fused A/B noising 的调用方工作区接口；本工作程序已为两侧分配 split-K partial、counter，并为 B 侧分配 Gram 缓冲。PR 598 声明主要是重构，仍未合并；修改 Python 工作程序后需重新编译 Tominer。
 
 在 Linux 上准备近期稳定版 Rust、C/C++ 工具链、Git、uv 和 Python 3.12。Tominer 和 Pearl 的源码目录应当并列，避免嵌套 Cargo 工作区。下列脚本只创建依赖环境，目标目录必须尚不存在。
 
@@ -16,9 +16,9 @@ bash fp8/prepare.sh cu13 "$HOME/pearl-v4-cu13"
 | 选项 | 适用范围 |
 | --- | --- |
 | `cu13` | 上游 CUDA 13 环境，需匹配驱动。使用上游 uv.lock。 |
-| `cu128` | CUDA 12.8 实验配置，使用独立目录和 PyTorch 2.10.0 cu128。覆盖了上游的依赖版本要求，尚未验证 JIT 编译和数值兼容性。 |
+| `cu128` | CUDA 12.8 实验配置，使用独立目录和 PyTorch 2.10.0 cu128。覆盖了上游对 PyTorch 2.14、CUDA 13 和 CUTLASS DSL 的依赖要求，尚未验证 JIT 编译和数值兼容性；不能据此认定驱动 570.86.10 可以运行。 |
 
-安装脚本不改系统驱动。依赖安装、模块导入和成功生成有效证明是三个独立的检查步骤。机器上没有指定虚拟环境时，传入 `--python` 选择解释器。
+安装脚本不改系统驱动。依赖安装、模块导入和成功生成有效证明是三个独立的检查步骤。机器上没有指定虚拟环境时，传入 `--python` 选择解释器。Pearl 主分支的 FP8 grinding 与 jackpot 改动见 [PR 578](https://github.com/pearl-research-labs/pearl/pull/578)；本次核对过上述固定提交与主分支的 `batch_proof.rs`、`unpredictability.rs`、`jackpot_policy.rs` 和 `embedded_cache.rs`，对应文件的 Git blob SHA 一致。这不等于主网已启用 FP8。
 
 ## 验证
 

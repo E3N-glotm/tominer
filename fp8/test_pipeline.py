@@ -19,6 +19,8 @@ class Pipeline(unittest.TestCase):
         g.R = 32
         g.default_mixed_gemm_config.return_value = NS(ltile_rows=4, ltile_cols=128)
         g.pre_quant_output_shapes.return_value = ((4096, 4096), (4096, 512))
+        g.noisy_quant_workspace_shapes.return_value = ((4, 4096, 32), (128,))
+        g.noisy_quant_b_workspace_shapes.return_value = ((4, 4096, 32), (128,), (32, 32))
         p.local_device.return_value = NS(name=family)
         p.default_mining_config.return_value.device.name = family
         p.commitment_keys.return_value = b"A"*32, b"B"*32
@@ -49,6 +51,23 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(g.noisy_quant_b.call_count, 1)
             self.assertEqual(g.noisy_quant.call_count, 3)
             self.assertEqual(g.mixed_gemm.call_count, 3)
+            g.noisy_quant_workspace_shapes.assert_called_once_with(4096, 4096)
+            g.noisy_quant_b_workspace_shapes.assert_called_once_with(4096, 4096)
+            a_args = g.noisy_quant.call_args.args
+            b_args = g.noisy_quant_b.call_args.args
+            self.assertEqual(len(a_args), 13)
+            self.assertEqual(len(b_args), 14)
+            self.assertIs(a_args[11], engine.a_partials)
+            self.assertIs(a_args[12], engine.a_counters)
+            self.assertIs(b_args[11], engine.b_partials)
+            self.assertIs(b_args[12], engine.b_counters)
+            self.assertIs(b_args[13], engine.b_gram)
+            self.assertTrue(any(call.args == ((4, 4096, 32),)
+                                and call.kwargs["dtype"] is t.float32
+                                for call in t.zeros.call_args_list))
+            self.assertTrue(any(call.args == ((128,),)
+                                and call.kwargs["dtype"] is t.int32
+                                for call in t.zeros.call_args_list))
             self.assertEqual(pm.verify_plain_proof_v4.call_count, 2)
             self.assertEqual(p.default_mining_config.call_args.kwargs["device"].name, family)
             t.cuda.set_device.assert_called_once_with(2)

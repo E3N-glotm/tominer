@@ -5,7 +5,7 @@ if [[ $# != 2 || ( $1 != cu13 && $1 != cu128 ) || $2 != /* || -e $2 ]]; then
     echo "Usage: bash fp8/prepare.sh {cu13|cu128} /new/absolute/path" >&2
     exit 2
 fi
-rev=1406165cbf74f7d90d9fbfb11ee77ebdb4968942
+rev=e43a8ff42a2d87c1f97eb5a18dc78b4d483e00d2
 for tool in git uv cargo; do command -v "$tool" >/dev/null; done
 export NO_PROXY='*'
 unset HTTPS_PROXY HTTP_PROXY ALL_PROXY https_proxy http_proxy all_proxy

@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-PEARL_REV = "1406165cbf74f7d90d9fbfb11ee77ebdb4968942"
+PEARL_REV = "e43a8ff42a2d87c1f97eb5a18dc78b4d483e00d2"
 DIM = 4096
 ROWS, COLS = 4, 128
 MAX_TARGET = (1 << 256) - 1
@@ -164,6 +164,16 @@ class DenseFP8:
         self.input = self.alloc((DIM, DIM), torch.bfloat16)
         self.out = torch.empty_like(self.input)
         self.a, self.b = self.operand(), self.operand()
+        # The newer fused A/B noising kernels require caller-owned split-K
+        # partials and counters. Allocate their architecture-specific shapes
+        # once, together with B's Gram workspace.
+        a_partial, a_counter = gemm.noisy_quant_workspace_shapes(DIM, DIM)
+        b_partial, b_counter, b_gram = gemm.noisy_quant_b_workspace_shapes(DIM, DIM)
+        self.a_partials = self.alloc(a_partial, torch.float32)
+        self.a_counters = self.alloc(a_counter, torch.int32)
+        self.b_partials = self.alloc(b_partial, torch.float32)
+        self.b_counters = self.alloc(b_counter, torch.int32)
+        self.b_gram = self.alloc(b_gram, torch.float32)
         print(f"FP8 SM{cc[0]}{cc[1]} logical device {gpu}, {self.cfg.device.name} arithmetic")
 
     def alloc(self, shape, dtype):
@@ -205,7 +215,7 @@ class DenseFP8:
         self.packed = g.pack_noise_factor(f1)
         g.noisy_quant_b(b.codes, b.scales, noise_key, self.stats,
                         g.pack_noise_factor(self.f2), f1, b.alpha, b.beta, b.noise,
-                        b.fp8, b.peel, self.alloc((g.R, g.R), t.float32))
+                        b.fp8, b.peel, self.b_partials, self.b_counters, self.b_gram)
         self.inv_b = t.reciprocal(b.alpha.float()).contiguous()
         target = expand(compact(job["target"]))
         self.limit = min(MAX_TARGET, target * ROWS * COLS * DIM).to_bytes(32, "little")
@@ -219,7 +229,8 @@ class DenseFP8:
                                  self.scratch, self.keys, self.stats,
                                  p_a=self.cfg.p_a(DIM), config=self.hash_cfg)
         g.noisy_quant(a.codes, a.scales, self.keys[32:64], self.stats, self.packed,
-                      self.f2, a.alpha, a.beta, a.noise, a.fp8, a.peel)
+                      self.f2, a.alpha, a.beta, a.noise, a.fp8, a.peel,
+                      self.a_partials, self.a_counters)
         g.mixed_gemm(a.fp8, b.fp8, a.peel, b.peel, a.alpha, self.inv_b,
                      self.keys[64:], self.threshold, self.out, self.signal,
                      a.codes, a.scales, self.seed_gpu, config=self.gemm_config)
