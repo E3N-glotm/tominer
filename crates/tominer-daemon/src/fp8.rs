@@ -8,7 +8,8 @@ const BACKEND: &str = include_str!("../../../fp8/worker.py");
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
     /// Python interpreter in the pinned Pearl virtual environment.
-    #[arg(long, default_value = "python3")]
+    #[cfg_attr(windows, arg(long, default_value = "python"))]
+    #[cfg_attr(not(windows), arg(long, default_value = "python3"))]
     python: PathBuf,
 
     /// Live V4 mode. Absolute path to a local Pearl Gateway Unix socket.
@@ -71,6 +72,7 @@ pub fn run(args: Args) -> i32 {
 mod tests {
     use crate::cli::{Cli, Commands};
     use clap::Parser;
+    use std::path::PathBuf;
 
     #[test]
     fn fp8_is_opt_in_and_modes_are_exclusive() {
@@ -79,6 +81,7 @@ mod tests {
             panic!()
         };
         assert!(args.gateway_socket.is_none() && !args.self_test && args.verify.is_none());
+        assert_eq!(args.python, PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
         for conflict in ["--self-test", "--verify=x"] {
             assert!(
                 Cli::try_parse_from(["tominer", "fp8", "--gateway-socket=/a", conflict]).is_err()
