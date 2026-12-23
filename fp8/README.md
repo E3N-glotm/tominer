@@ -50,6 +50,22 @@ bash fp8/cuda128/build.sh
 
 因此剩余工作按优先级是：①在 5090 机器上装 `cu128` 环境，验证导入、首次 JIT，并把 cu128 与 cu13 两侧的命中与证明字节做一致性对照；②H200 侧只做一次离线自检（`--self-test --gpu N`）；③两步都通过后才谈得上替换生产矿机。在此之前，本分支的实测状态仍是：CPU 测试通过，GPU 实测 0 次。
 
+### 2026-12-23 复核：上游动向、轮子内容与离线可行性
+
+**上游没有出现需要我们跟随的变化。**
+
+- Pearl `master` 最新 `18ef9a0`（v1.6.3，安全加固），`fp8-scheme` 最新 `1406165`（把 master 合入 fp8-scheme 的记录提交）；`miner-optimizations` 分支最新 `06fd4dc`（#597，vLLM 侧 CPU-B 发布优化）。相对我们固定的 `e43a8ff`，`06fd4dc` 在 `pearl-gemm` 的差异集中在 `noisy_quant/_kernel.py`、`_kernel_common.py`、`_quantization_ops.py`、`pre_quant/_kernel.py`、`mixed_gemm/_lottery.py` 和 `noisy_quant/_host.py`（+1 行 `nonce_tail_only`）；**`_kernel_sm90.py` 与 `_kernel_sm120.py` 四个文件零差异**，`pyproject.toml` 也零差异，`mixed_gemm` 的公开签名仍是 `(a_codes, a_scales, commitment_hash_b, …)`，`noisy_quant_b_workspace_shapes` 仍在。因此 `worker.py` 与固定提交的接口无需改动。
+- Pearl 新增的开 PR 均与算力无关：#600 `pearl-stratum-proxy`（fp8-scheme 基线上，矿池代理）、#599 许可证、#565 指标导出。#598 仍 open、head 仍 `e43a8ff`。
+- BPM（`pushsoftnow/blackwell_pearl_miner`）最新仍是 `fd427253`（12-10），这一轮加的是 `--test-fp8` 诊断探针：在参考向量不匹配时回读 `f780` 的原始 FP32 累加器（`acc0`）与固定参考 `[0x4889b9e7, 0xc82ba848, 0x480c5757, 0x46f55328]` 比对，说明其 FP8 内核至今仍在排查数值偏差；仍是实验状态，不能当现成的 5090 后端。
+- `tomprl/tominer` 最新仍为 `f445fa7`（12-17），已在本分支历史中；其后无新提交。需要注意的是历史里已有的 `fe9dcef`：HAL 在 `cuModuleLoadDataEx` 之前检查 CUBIN ELF，`EI_OSABI=0x41` 且 `EI_ABIVERSION>=8` 的 CUDA 13 产物在 `driver_version < 13000` 上直接判为不支持并回落 PTX —— 这是旧 Rust 内核路径对“13 编译、12 驱动”的显式防护，与 `fp8` 分环境方案互相独立。
+
+**cu128 轮子层面的离线核查（仍非安装、非 JIT）。**
+
+- 下载并解包 `quack-kernels==0.6.5` 的 wheel 后核对：包含 `quack/gemm_sm120.py`，其中确实有 `class GemmSm120`、`mma_n_warp_run`、`_sf_group_vmk`；`pearl_gemm` 的 `_kernel_sm120.py` 所导入的 `quack.copy_utils`、`quack.sm80_utils`、`quack.gemm_base`、`quack.pipeline`、`quack.rounding`、`quack.cute_dsl_utils` 全部存在。即 `pearl-gemm` 依赖的 SM120 底座在该版本上存在。
+- 下载 `nvidia-cutlass-dsl==4.8.0`、`nvidia-cutlass-dsl-libs-base==4.8.0`、`nvidia-cutlass-dsl-libs-core==4.8.0` 后核对：Pearl 内核源码用到的 DSL 符号都在（`Boolean`、`Float8E4M3FN`、`Float8E8M0FNU`、`BFloat16`、`Int32/Int64/Uint32/Float32`、`const_expr`、`range_constexpr`、`recast_ptr`、`recast_tensor`、`make_fake_tensor`、`make_fake_stream`、`from_dlpack`、`TiledMma`），子模块 `cutlass.cute.nvgpu.warp`、`cutlass.pipeline`、`cutlass.utils.blackwell_helpers`、`cutlass.utils.blockscaled_layout`、`cutlass.cute.runtime` 均存在。
+- `nvidia-cutlass-dsl-libs-cu12==4.8.0` 的元数据确认有 `cp312-manylinux_2_28_x86_64` 轮子，依赖 `cuda-bindings>=12.8`；该 91.7 MB 轮子在本轮下载时卡在传输阶段被中止，因此只核到元数据与索引条目，未解包其二进制。
+- 仍未验证的：cu12 版 DSL 实际 JIT 编译出的 SM120 内核是否与 cu13 版逐位一致、`torch 2.10.0+cu128` 与 `quack 0.6.5` 的运行时兼容、以及该虚拟环境在驱动 570.86.10 上的首次编译与数值输出。这三点只能靠实机验证，本轮未触碰任何 GPU。
+
 ## 验证
 
 以下检查仅使用 CPU，无需 CUDA、钱包或矿池。默认命令使用 Python 标准库检查合成任务。单元测试用内存字节流和模拟内核检查收发顺序及两种架构分派。
