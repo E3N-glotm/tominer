@@ -25,14 +25,20 @@ if [[ $1 == cu13 ]]; then
     uv sync --frozen --no-dev --inexact --package pearl-gemm
 else
     # Experimental 570-driver profile. Override packaging constraints only.
-    # CUDA 13 is the pinned Pearl stack's upstream target.
+    # CUDA 13 is the pinned Pearl stack's upstream target. The pinned revision
+    # declares nvidia-cutlass-dsl[cu13]>=4.8.0, cuda-python>=13.0 and
+    # quack-kernels>=0.6.4. Keep the CUTLASS DSL floor (4.8.0) and ask for
+    # its cu12 build instead of the cu13 extra: nvidia-cutlass-dsl-libs-cu12
+    # 4.8.0 needs cuda-bindings>=12.8, so it works with CUDA 12.8 runtime.
+    # quack-kernels 0.6.4 pins nvidia-cutlass-dsl==4.6.2, which is below that
+    # floor; 0.6.5 accepts nvidia-cutlass-dsl>=4.7.
     cat >.venv/overrides.txt <<'EOF'
 torch==2.10.0+cu128
 cuda-python>=12.8,<13
-nvidia-cutlass-dsl==4.6.2
+nvidia-cutlass-dsl==4.8.0
 EOF
     uv pip install --python "$py" --index https://download.pytorch.org/whl/cu128 \
-        --overrides .venv/overrides.txt 'quack-kernels==0.6.4' \
+        --overrides .venv/overrides.txt 'quack-kernels==0.6.5' \
         'apache-tvm-ffi==0.1.11' ./pearl-blake3 ./py-pearl-mining \
         ./miner/miner-utils ./miner/pearl-gateway ./miner/miner-base ./miner/pearl-gemm
 fi

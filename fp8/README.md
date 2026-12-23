@@ -16,7 +16,7 @@ bash fp8/prepare.sh cu13 "$HOME/pearl-v4-cu13"
 | 选项 | 适用范围 |
 | --- | --- |
 | `cu13` | 上游 CUDA 13 环境，需匹配驱动。使用上游 uv.lock。 |
-| `cu128` | CUDA 12.8 实验配置，使用独立目录和 PyTorch 2.10.0 cu128。覆盖了上游对 PyTorch 2.14、CUDA 13 和 CUTLASS DSL 的依赖要求，尚未验证 JIT 编译和数值兼容性；不能据此认定驱动 570.86.10 可以运行。 |
+| `cu128` | CUDA 12.8 实验配置，使用独立目录、PyTorch 2.10.0 cu128、`nvidia-cutlass-dsl==4.8.0` 的 cu12 库和 `quack-kernels==0.6.5`（覆盖上游对 PyTorch 2.14、CUDA 13 的依赖）。尚未验证 JIT 编译和数值兼容性；不能据此认定驱动 570.86.10 可以运行。 |
 
 安装脚本不改系统驱动。依赖安装、模块导入和成功生成有效证明是三个独立的检查步骤。机器上没有指定虚拟环境时，传入 `--python` 选择解释器。Pearl 主分支的 FP8 grinding 与 jackpot 改动见 [PR 578](https://github.com/pearl-research-labs/pearl/pull/578)；本次核对过上述固定提交与主分支的 `batch_proof.rs`、`unpredictability.rs`、`jackpot_policy.rs` 和 `embedded_cache.rs`，对应文件的 Git blob SHA 一致。这不等于主网已启用 FP8。
 
@@ -41,7 +41,10 @@ bash fp8/cuda128/build.sh
 - 驱动 570.86.10 是 CUDA 12.8 GA 的配套 Linux 驱动（CUDA 12.8 发行说明表 1），并且 CUDA 12.x 的次版本兼容下限是 525.60.13，所以 570.86.10 运行 CUDA 12.8 运行时与 `sm_120` 内核在版本关系上是成立的。
 - CUDA 13.x 的次版本兼容下限是 **580**，590/595 分支分别对应 CUDA 13.1/13.2。因此驱动 570.86.10 **不能**跑上游 cu13 环境；H200 的 595.71.05 可以。
 - `worker.py` 已经按 `torch.cuda.get_device_capability()` 在 SM90 与 SM120 之间分派，`prepare.sh` 已经有 `cu13` 与 `cu128` 两套互不干扰的环境。也就是说“一份工程、两个环境、两台机器”已经是当前工程的形态，缺的是 cu128 那一侧的可用性证明。
-- 上游固定提交的 `pearl-gemm` 依赖被钉在 CUDA 13：`nvidia-cutlass-dsl[cu13]>=4.6.0`、`cuda-python>=13.0,<13.1`，`uv.lock` 里是 `torch==2.13.0+cu130`。`prepare.sh cu128` 用 `torch==2.10.0+cu128`、`cuda-python>=12.8,<13`、`nvidia-cutlass-dsl==4.6.2` 覆盖后，`nvidia-cutlass-dsl-libs-cu12==4.6.2` 这条 cu12 分支确实存在（其依赖为 `cuda-python>=12.8`、`nvidia-cuda-nvdisasm<14,>=13.3`），所以 cu128 覆盖并不是拼不出依赖，而是**从未验证过它 JIT 出来的 SM120 内核与 cu13 版逐位一致**。
+- 上游固定提交 `e43a8ff` 的 `pearl-gemm/pyproject.toml` 把依赖钉在 CUDA 13：`nvidia-cutlass-dsl[cu13]>=4.8.0`、`cuda-python>=13.0,<13.1`、`quack-kernels>=0.6.4`、`apache-tvm-ffi>=0.1.11,<0.1.12`，`cuda` extra 为 `torch==2.14.0` 与 `triton~=3.8.0`。
+- 本轮发现 `prepare.sh cu128` 原先的 `nvidia-cutlass-dsl==4.6.2` 覆盖**低于上游声明的 4.8.0 下限**（且 `quack-kernels==0.6.4` 正好钉死 `4.6.2`），已改为 `nvidia-cutlass-dsl==4.8.0` + `quack-kernels==0.6.5`。依据：PyPI 上 `nvidia-cutlass-dsl-libs-cu12==4.8.0` 提供 cp312 x86_64 轮子，依赖 `cuda-bindings>=12.8` 且不再强制 `nvidia-cuda-nvdisasm>=13.3`；`quack-kernels==0.6.5` 要求 `nvidia-cutlass-dsl>=4.7`，与 4.8.0 相容。`cuda-python` 仍覆盖为 `>=12.8,<13`（12.8.0/12.9.x 均提供 `cuda-bindings`），`torch==2.10.0+cu128` 的 cp312 Linux 轮子在 PyTorch 索引中存在。
+- 该提交里 Triton 只在两个地方被真正导入：`pearl_gemm.activation_peel._kernel`（该子包不被 `pearl_gemm/__init__.py` 导入）和 `autotune.py` 某个函数内的延迟导入；`worker.py` 的稠密挖矿路径不经过它们，因此 `triton~=3.8.0` 不是该路径的必要依赖。
+- 以上只是元数据层面的自洽：`cu128` 环境仍**从未实际安装、导入或 JIT**，所以“cu12 版 DSL JIT 出的 SM120 内核与 cu13 版逐位一致”仍是未验证项。
 - 已直接拉取本工作区固定的 `e43a8ff` 并核对对象树：该提交**本身就含** SM120 专用 CuTe 内核 `mixed_gemm/_kernel_sm120.py` 与 `noisy_quant/_kernel_sm120.py`，且 `mixed_gemm/_host.py` 的 `_SUPPORTED_ARCHS = (SM90, SM100, SM120)`、SM120 抽签族为 4 行、默认配置 `tile_m=128, tile_n=128, cluster 1x1`，与 `worker.py` 的 4 × 128 一致。也就是说 5090 的原生 FP8 内核不需要我们重写，缺的只是 cu12 侧依赖链能否 JIT 出这些内核。
 - `fp8/cuda128/lottery_fold.cu` 这条自研 CUDA C++ 路线与上面的 CuTe DSL 路线是**两条并行方案**，它只覆盖 7 个环节里的抽签折叠一个，未接入 `worker.py`，且开发机没有 `nvcc`，至今没有编译过。
 
